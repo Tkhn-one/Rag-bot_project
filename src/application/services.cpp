@@ -100,8 +100,8 @@ Result<CharacterRange> locateQuote(std::string_view block, const Citation& citat
     return CharacterRange{first, first + characterCount(citation.quote()) - 1};
 }
 
-Result<ImportReport> IndexingService::import(const std::filesystem::path& path) {
-    return store_.importSource(path, [this](const auto& copy) { return parse(copy); });
+Result<ImportReport> IndexingService::import(const std::filesystem::path& path, std::stop_token stop) {
+    return store_.importSource(path, [this](const auto& copy) { return parse(copy); }, stop);
 }
 
 Result<ImportReport> IndexingService::update(DocumentId id, const std::filesystem::path &path,

@@ -15,6 +15,8 @@ public:
     static Result<std::unique_ptr<SqliteKnowledgeStore>> openInMemory();
 
     Result<ImportReport> importSource(const std::filesystem::path& path, const ParseSource& parse) override;
+    Result<ImportReport> importSource(const std::filesystem::path& path, const ParseSource& parse,
+                                      std::stop_token stop) override;
     Result<ImportReport> updateSource(DocumentId id, const std::filesystem::path &path,
                                       const ParseSource &parse, std::stop_token stop = {}) override;
     Result<DeletionPlan> deletionPlan(DocumentId id) const override;

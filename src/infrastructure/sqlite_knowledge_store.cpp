@@ -793,6 +793,11 @@ Result<ImportReport> SqliteKnowledgeStore::importSource(const std::filesystem::p
     return importManaged(path, parse, {});
 }
 
+Result<ImportReport> SqliteKnowledgeStore::importSource(const std::filesystem::path& path, const ParseSource& parse,
+                                                        std::stop_token stop) {
+    return importManaged(path, parse, {}, stop);
+}
+
 Result<ImportReport> SqliteKnowledgeStore::updateSource(DocumentId id, const std::filesystem::path &path,
                                                         const ParseSource &parse, std::stop_token stop) {
     if (!id || !std::in_range<sqlite3_int64>(id)) return AppError::StoreWriteFailed;

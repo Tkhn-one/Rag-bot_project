@@ -124,6 +124,11 @@ public:
 
     using ParseSource = std::function<Result<ParsedSource>(const std::filesystem::path&)>;
     virtual Result<ImportReport> importSource(const std::filesystem::path& path, const ParseSource& parse);
+    virtual Result<ImportReport> importSource(const std::filesystem::path& path, const ParseSource& parse,
+                                              std::stop_token stop) {
+        if (stop.stop_requested()) return AppError::Cancelled;
+        return importSource(path, parse);
+    }
     virtual Result<ImportReport> updateSource(DocumentId, const std::filesystem::path &, const ParseSource &,
                                               std::stop_token = {}) {
         return AppError::StoreWriteFailed;

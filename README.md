@@ -48,6 +48,23 @@ THIN и FAT обе выполняют поиск локально и включ�
 
 ## Сборка и демонстрация
 
+### Библиотека Qt Widgets (этап 5, шаг 2а)
+
+Для сборки GUI нужен Qt **6.10.3 MSVC 2022 x64** (Widgets). Согласованный пакет qtbase из официального репозитория проверен по SHA-256 `4db84dee7fe3c558f242bef0a88852613af76580dc6d2b24596479f47004dad7`. В локальной среде он распакован в `build/qt-sdk`. Укажите свой каталог Qt через `CMAKE_PREFIX_PATH`. Остальные параметры существующей сборки сохраняются при повторной конфигурации.
+
+```powershell
+cmake -S . -B build -DBUILD_GUI=ON "-DCMAKE_PREFIX_PATH=$(Resolve-Path build/qt-sdk)"
+cmake --build build --config Release --target rag_gui rag_gui_tests
+ctest --test-dir build -C Release -R '^gui_library$' --output-on-failure
+$env:PATH = "$(Resolve-Path build/qt-sdk/bin);$env:PATH"
+$env:QT_PLUGIN_PATH = (Resolve-Path build/qt-sdk/plugins).Path
+.\build\Release\rag_gui.exe
+```
+
+В окне можно создать или открыть SQLite-библиотеку, выбрать локальные GGUF-эмбеддинги, импортировать файлы или папку с TXT/PDF/DOCX, обновить выбранный документ и удалить его с подтверждением. Столбец приватности показывает действующую политику. Для библиотеки с гибридным индексом выберите её прежнюю модель. При отсутствии модели доступен FTS5, если профиль библиотеки совместим. Отмена прерывает публикацию текущего документа на границе безопасной операции; завершённые файлы остаются в библиотеке. При неизвестном контексте окно предлагает отдельно подтвердить очистку, после которой удаление необходимо запросить снова.
+
+Для локальной разработки можно разместить DLL и платформенный плагин рядом с EXE командой `build\qt-sdk\bin\windeployqt.exe --release --no-compiler-runtime --no-translations build\Release\rag_gui.exe`. Самостоятельные архивы THIN/FAT, лицензии и испытания на чистых ОС относятся к шагу 3.
+
 Нужны MSVC из Visual Studio Build Tools 2022, Windows SDK и CMake 3.21 или новее. Откройте Developer PowerShell или Developer Command Prompt для Visual Studio 2022. Перед сборкой перейдите в папку проекта, где находится `CMakeLists.txt`. Команда `cmake -S .` использует текущую папку как источник. В Developer Command Prompt для перехода можно использовать `cd /d "C:\Projects\Rag-bot"`, подставив свой путь.
 
 ```powershell

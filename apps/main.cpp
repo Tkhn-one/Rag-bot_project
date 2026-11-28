@@ -1,5 +1,5 @@
 #include "rag/application/services.hpp"
-#include "rag/infrastructure/adapters.hpp"
+#include "rag/infrastructure/document_reader.hpp"
 #include "rag/infrastructure/local_embeddings.hpp"
 #include "rag/infrastructure/local_llama_provider.hpp"
 #include "rag/infrastructure/local_path.hpp"
@@ -20,26 +20,6 @@
 #include <vector>
 
 namespace {
-
-class DocumentReader final : public rag::IDocumentReader {
-public:
-    rag::Result<rag::ExtractedDocument> read(const std::filesystem::path& path) const override {
-        const rag::IDocumentReader* readers[] = {&txt_, &pdf_, &docx_};
-        for (const auto* reader : readers) {
-            auto result = reader->read(path);
-            const auto* error = std::get_if<rag::AppError>(&result);
-            if (!error || *error != rag::AppError::UnsupportedFormat) {
-                return result;
-            }
-        }
-        return rag::AppError::UnsupportedFormat;
-    }
-
-private:
-    rag::TxtReader txt_;
-    rag::PdfReader pdf_;
-    rag::DocxReader docx_;
-};
 
 void print(DWORD handleId, std::ostream& stream, const std::string& utf8) {
     if (utf8.empty()) {
@@ -133,7 +113,7 @@ int wmain(int argc, wchar_t* argv[]) {
             }
             auto configured = store.configureSearch(embeddings.get());
             if (auto *error = std::get_if<rag::AppError>(&configured)) return reportError(*error);
-            const DocumentReader reader;
+            const rag::DocumentReader reader;
             auto result = rag::IndexingService(reader, store).update(*id, argv[argc - 1]);
             if (auto *error = std::get_if<rag::AppError>(&result)) return reportError(*error);
             print(STD_OUTPUT_HANDLE, std::cout,
@@ -341,7 +321,7 @@ int wmain(int argc, wchar_t* argv[]) {
     }
 
     auto runQuestion = [&](rag::ILlmProvider& provider) {
-        const DocumentReader reader;
+        const rag::DocumentReader reader;
         rag::IndexingService index(reader, *store);
         rag::ValidatingLlmProvider validated(provider);
         rag::CachingLlmProvider cached(validated, *store);

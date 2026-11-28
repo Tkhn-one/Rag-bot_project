@@ -4,7 +4,7 @@ project(RagBot LANGUAGES C CXX)
 option(BUILD_GUI "Build the Qt interface" OFF)
 option(WITH_LOCAL_LLM "Build the local generation provider" OFF)
 if(BUILD_GUI)
-    message(FATAL_ERROR "The Qt interface is pending.")
+    find_package(Qt6 6.10.3 EXACT REQUIRED COMPONENTS Widgets)
 endif()
 
 set(CMAKE_CXX_EXTENSIONS OFF)
@@ -165,6 +165,12 @@ endif()
 
 add_executable(rag_cli apps/main.cpp src/presentation/cli.cpp)
 target_link_libraries(rag_cli PRIVATE rag_application rag_infrastructure)
+if(BUILD_GUI)
+    add_executable(rag_gui WIN32 apps/gui_main.cpp src/presentation/library_window.cpp src/presentation/cli.cpp)
+    target_link_libraries(rag_gui PRIVATE rag_application rag_infrastructure Qt6::Widgets)
+    add_custom_command(TARGET rag_gui POST_BUILD
+        COMMAND "${CMAKE_COMMAND}" -E copy_if_different "$<TARGET_FILE:rag_pdfium>" "$<TARGET_FILE_DIR:rag_gui>")
+endif()
 add_custom_command(TARGET rag_cli POST_BUILD
     COMMAND "${CMAKE_COMMAND}" -E copy_if_different
             "$<TARGET_FILE:rag_pdfium>" "$<TARGET_FILE_DIR:rag_cli>"
@@ -172,6 +178,17 @@ add_custom_command(TARGET rag_cli POST_BUILD
 
 include(CTest)
 if(BUILD_TESTING)
+    if(BUILD_GUI)
+        add_executable(rag_gui_tests tests/gui_library_tests.cpp src/presentation/library_window.cpp src/presentation/cli.cpp)
+        target_link_libraries(rag_gui_tests PRIVATE rag_application rag_infrastructure Qt6::Widgets)
+        add_custom_command(TARGET rag_gui_tests POST_BUILD
+            COMMAND "${CMAKE_COMMAND}" -E copy_if_different "$<TARGET_FILE:rag_pdfium>" "$<TARGET_FILE_DIR:rag_gui_tests>")
+        add_test(NAME gui_library COMMAND "${CMAKE_COMMAND}" -E env
+            "QT_QPA_PLATFORM=offscreen"
+            "PATH=$<TARGET_FILE_DIR:Qt6::Core>;$ENV{PATH}"
+            "QT_PLUGIN_PATH=$<TARGET_FILE_DIR:Qt6::Core>/../plugins"
+            "$<TARGET_FILE:rag_gui_tests>" "${CMAKE_CURRENT_SOURCE_DIR}/data/demo")
+    endif()
     add_executable(rag_tests tests/prototype_tests.cpp)
     target_link_libraries(rag_tests PRIVATE rag_infrastructure)
     foreach(case IN ITEMS answer empty_file empty_question no_match

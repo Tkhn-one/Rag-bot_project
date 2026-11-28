@@ -11,7 +11,7 @@ public:
     IndexingService(const IDocumentReader& reader, IKnowledgeStore& store)
         : reader_(reader), store_(store) {}
 
-    Result<ImportReport> import(const std::filesystem::path& path);
+    Result<ImportReport> import(const std::filesystem::path& path, std::stop_token stop = {});
     Result<ImportReport> update(DocumentId id, const std::filesystem::path &path, std::stop_token stop = {});
 
   private:
