@@ -107,6 +107,21 @@ RemoteApiProvider::RemoteApiProvider(IHttpTransport& transport, const ISecretSto
                ";max_fragments=" + std::to_string(maxFragments),
                "responses-cited-claims-v1", std::string(endpoint), std::move(credentialScope)} {}
 
+RemoteApiProvider::RemoteApiProvider(IHttpTransport& transport, const ISecretStore& secrets,
+                                     std::string modelId, ResolveScope resolveScope)
+    : RemoteApiProvider(transport, secrets, std::move(modelId), std::string{}) {
+    resolveScope_ = std::move(resolveScope);
+}
+
+Result<ModelProfile> RemoteApiProvider::admittedProfile() const {
+    if (!resolveScope_) return profile_;
+    auto scope = resolveScope_();
+    if (auto* error = std::get_if<AppError>(&scope)) return *error;
+    auto resolved = profile_;
+    resolved.credentialScope = std::get<std::string>(std::move(scope));
+    return resolved;
+}
+
 Result<std::size_t> RemoteApiProvider::evidenceCount(const GenerationRequest& request) const {
     try {
         // The serialized UTF-8 body includes instructions, question, context and format overhead.
@@ -123,6 +138,7 @@ Result<std::size_t> RemoteApiProvider::evidenceCount(const GenerationRequest& re
 }
 
 Result<GenerationResult> RemoteApiProvider::generate(const GenerationRequest& request) {
+    if (request.stop.stop_requested()) return AppError::Cancelled;
     if (request.evidence.empty()) return GenerationResult{};
     try {
         const auto body = requestBody(request, profile_.modelId, request.evidence.size());
@@ -134,7 +150,9 @@ Result<GenerationResult> RemoteApiProvider::generate(const GenerationRequest& re
         const auto& token = std::get<std::string>(key);
         if (!validBearer(token)) return AppError::ApiKeyUnavailable;
 
-        auto result = transport_.post({endpoint, token, body});
+        if (request.stop.stop_requested()) return AppError::Cancelled;
+        auto result = transport_.post({endpoint, token, body, request.stop});
+        if (request.stop.stop_requested()) return AppError::Cancelled;
         if (const auto* error = std::get_if<AppError>(&result)) return *error;
         const auto& response = std::get<HttpResponse>(result);
         if (response.status != 200) return httpError(response.status);

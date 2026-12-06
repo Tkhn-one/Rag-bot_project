@@ -13,6 +13,9 @@
 #include <QThread>
 #include <QTimer>
 #include <QMessageBox>
+#include <QTextEdit>
+#include <QComboBox>
+#include <QInputDialog>
 #include <atomic>
 #include <iostream>
 #include <stdexcept>
@@ -34,6 +37,18 @@ void write(const QString& path, const QByteArray& data) {
     QFile file(path);
     require(file.open(QIODevice::WriteOnly) && file.write(data) == data.size(), "fixture write failed");
 }
+class ControlledCitationSource final : public rag::ICitationSource {
+public:
+    const rag::ICitationSource* inner = nullptr;
+    std::atomic_bool fail = false;
+
+    rag::Result<rag::CitationSource> resolveSource(const rag::IndexRevision& revision,
+                                                  const rag::Citation& citation) const override {
+        if (fail.load()) return rag::AppError::InvalidCitation;
+        return inner->resolveSource(revision, citation);
+    }
+};
+
 class ControlledReader final : public rag::IDocumentReader {
 public:
     mutable std::atomic_bool entered = false;
@@ -66,17 +81,56 @@ int main(int argc, char** argv) {
         require(QFile::copy(QDir(demo).filePath("backup-register.docx"), QDir(folder).filePath("register.docx")), "copy DOCX");
         const auto db = root.filePath("library.sqlite");
         ControlledReader reader;
-        auto open = [](const std::filesystem::path& path, bool create) -> rag::Result<rag::LibrarySession> {
+        ControlledCitationSource citationSource;
+        auto open = [&citationSource](const std::filesystem::path& path, bool create) -> rag::Result<rag::LibrarySession> {
             auto result = rag::SqliteKnowledgeStore::open(path, create);
             if (auto* error = std::get_if<rag::AppError>(&result)) return *error;
             auto store = std::get<std::unique_ptr<rag::SqliteKnowledgeStore>>(std::move(result));
             auto* concrete = store.get();
+            citationSource.inner = concrete;
             return rag::LibrarySession{{}, std::move(store), [concrete](const rag::IEmbeddingProvider* model) {
                 return concrete->configureSearch(model);
-            }};
+            }, concrete, concrete, concrete, &citationSource};
+        };
+        std::atomic_int generatorCalls = 0;
+        std::atomic_bool generationEntered = false;
+        int keyWrites = 0, keyRemovals = 0;
+        rag::GuiQuestionServices questions;
+        questions.saveKey = [&](std::wstring_view key) -> rag::Result<bool> {
+            require(key == L"fixture-key", "expected masked fixture key");
+            ++keyWrites;
+            return true;
+        };
+        questions.removeKey = [&]() -> rag::Result<bool> { ++keyRemovals; return true; };
+        questions.ask = [&](rag::LibrarySession& session, const rag::QuestionSettings& settings, std::string text,
+                           std::stop_token stop) -> rag::Result<rag::Answer> {
+            class Probe final : public rag::ILlmProvider {
+            public:
+                Probe(rag::GuiProvider kind, std::atomic_int& calls, std::atomic_bool& entered)
+                    : kind_(kind), calls_(calls), entered_(entered) {}
+                rag::ModelProfile profile() const override {
+                    return {kind_ == rag::GuiProvider::OpenAI ? rag::ProcessingType::Remote : rag::ProcessingType::Local,
+                            "gui-test"};
+                }
+                rag::Result<rag::GenerationResult> generate(const rag::GenerationRequest& request) override {
+                    ++calls_;
+                    if (request.question.text() == "Budget cancel") {
+                        entered_ = true;
+                        for (int i = 0; i < 200 && !request.stop.stop_requested(); ++i) QThread::msleep(5);
+                    }
+                    return rag::MockProvider{}.generate(request);
+                }
+            private:
+                rag::GuiProvider kind_;
+                std::atomic_int& calls_;
+                std::atomic_bool& entered_;
+            } provider(settings.provider, generatorCalls, generationEntered);
+            rag::ValidatingLlmProvider valid(provider);
+            rag::CachingLlmProvider cached(valid, *session.cache);
+            return rag::RagService(*session.store, *session.retriever, cached, session.history).ask(std::move(text), stop);
         };
         rag::LibraryWindow window(open, {}, reader,
-                                  [](const auto& path) { return rag::isLocalStoragePath(path); });
+                                  [](const auto& path) { return rag::isLocalStoragePath(path); }, std::move(questions));
         window.show();
         auto* table = window.findChild<QTableWidget*>("documents");
         auto* results = window.findChild<QListWidget*>("results");
@@ -111,6 +165,75 @@ int main(int argc, char** argv) {
         window.openPath(db, false);
         waitUntil([&] { return !window.isBusy(); });
         require(table->rowCount() == 3, "cancelled document absent after reopen");
+        auto* history = window.findChild<QListWidget*>("history");
+        auto* answer = window.findChild<QTextEdit*>("answer");
+        auto* citations = window.findChild<QListWidget*>("citations");
+        auto* source = window.findChild<QTextEdit*>("source");
+        window.askQuestion("Budget");
+        window.askQuestion("Second click");
+        waitUntil([&] { return !window.isBusy(); });
+        require(history->count() == 1 && citations->count() > 0, "one completed question and citations");
+        window.askQuestion("Budget");
+        waitUntil([&] { return !window.isBusy(); });
+        require(history->count() == 2 && answer->toPlainText().contains("Ответ из кэша"), "cache shown");
+        require(generatorCalls == 1, "repeat must not call generator");
+        citations->setCurrentRow(0);
+        citations->itemClicked(citations->item(0));
+        waitUntil([&] { return !window.isBusy(); });
+        require(source->toPlainText().contains("Budget") && !source->extraSelections().empty(), "source highlighted");
+        auto* openCopy = window.findChild<QPushButton*>("openCopy");
+        require(openCopy && openCopy->isEnabled(), "verified copy is available");
+        citationSource.fail = true;
+        citations->itemClicked(citations->item(0));
+        waitUntil([&] { return !window.isBusy(); });
+        require(source->toPlainText().isEmpty() && source->extraSelections().empty() && !openCopy->isEnabled(),
+                "failed citation must clear previous text, highlight and copy access");
+        citationSource.fail = false;
+        citations->itemClicked(citations->item(0));
+        waitUntil([&] { return !window.isBusy(); });
+        require(!source->toPlainText().isEmpty() && openCopy->isEnabled(), "valid citation restores copy access");
+        citationSource.fail = true;
+        openCopy->click();
+        waitUntil([&] { return !window.isBusy(); });
+        require(source->toPlainText().isEmpty() && source->extraSelections().empty() && !openCopy->isEnabled(),
+                "failed copy revalidation must clear previous source");
+        citationSource.fail = false;
+        auto* provider = window.findChild<QComboBox*>("provider");
+        provider->setCurrentIndex(1);
+        window.askQuestion("Budget");
+        waitUntil([&] { return !window.isBusy(); });
+        require(history->count() == 2 && generatorCalls == 1, "closed document forbids remote generation");
+        provider->setCurrentIndex(0);
+        window.askQuestion("Budget cancel");
+        waitUntil([&] { return generationEntered.load(); });
+        require(!provider->isEnabled(), "mode cannot change while asking");
+        cancel->click();
+        waitUntil([&] { return !window.isBusy(); });
+        require(history->count() == 2 && generatorCalls == 2, "cancelled generation is not in history");
+        QPushButton* saveKey = nullptr;
+        QPushButton* removeKey = nullptr;
+        for (auto* button : window.findChildren<QPushButton*>()) {
+            if (button->text() == "Сохранить ключ") saveKey = button;
+            if (button->text() == "Удалить ключ") removeKey = button;
+        }
+        require(saveKey && removeKey, "key controls");
+        QTimer keyDialog;
+        keyDialog.setInterval(10);
+        QObject::connect(&keyDialog, &QTimer::timeout, &window, [] {
+            for (auto* widget : QApplication::topLevelWidgets()) {
+                if (auto* box = qobject_cast<QInputDialog*>(widget); box && box->isVisible()) {
+                    box->setTextValue("fixture-key");
+                    box->accept();
+                }
+                if (auto* box = qobject_cast<QMessageBox*>(widget); box && box->isVisible())
+                    box->button(QMessageBox::Yes)->click();
+            }
+        });
+        keyDialog.start();
+        saveKey->click();
+        removeKey->click();
+        keyDialog.stop();
+        require(keyWrites == 1 && keyRemovals == 1 && generatorCalls == 2, "key settings perform no generation");
         const auto changed = root.filePath("revision.txt");
         write(changed, "New version 40 days");
         const auto oldId = table->item(0, 0)->data(Qt::UserRole).toULongLong();

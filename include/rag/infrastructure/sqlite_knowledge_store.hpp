@@ -40,6 +40,8 @@ public:
     // Provider is local and must outlive subsequent indexing and search operations.
     Result<bool> configureSearch(const IEmbeddingProvider* provider, SearchSettings settings = {}, bool rebuild = false);
     Result<std::vector<Chunk>> retrieve(const Question& question, const LibrarySnapshot& library) const override;
+    Result<std::vector<Chunk>> retrieve(const Question& question, const LibrarySnapshot& library,
+                                       std::stop_token stop) const override;
 
 private:
     struct CloseDatabase {

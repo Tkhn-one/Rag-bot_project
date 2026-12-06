@@ -3,7 +3,10 @@
 #include "rag/infrastructure/sqlite_knowledge_store.hpp"
 #include "rag/infrastructure/local_embeddings.hpp"
 #include "rag/infrastructure/local_path.hpp"
+#include "rag/infrastructure/local_llama_provider.hpp"
+#include "rag/infrastructure/remote_api_provider.hpp"
 #include <QApplication>
+#include <QUuid>
 
 int main(int argc, char** argv) {
     QApplication app(argc, argv);
@@ -16,10 +19,41 @@ int main(int argc, char** argv) {
         auto* concrete = store.get();
         return rag::LibrarySession{{}, std::move(store), [concrete](const rag::IEmbeddingProvider* model) {
             return concrete->configureSearch(model);
-        }};
+        }, concrete, concrete, concrete, concrete};
     };
+    rag::GuiQuestionServices questions;
+    questions.ask = [](rag::LibrarySession& session, const rag::QuestionSettings& settings, std::string question,
+                       std::stop_token stop) -> rag::Result<rag::Answer> {
+        auto ask = [&](rag::ILlmProvider& provider) {
+            rag::ValidatingLlmProvider verified(provider);
+            rag::CachingLlmProvider cached(verified, *session.cache);
+            rag::RagService service(*session.store, *session.retriever, cached, session.history);
+            return service.ask(std::move(question), stop);
+        };
+        if (settings.provider == rag::GuiProvider::OpenAI) {
+            rag::WindowsOpenAiSecrets secrets(rag::ApiKeySource::CredentialManager);
+            rag::WinHttpTransport http;
+            rag::RemoteApiProvider provider(http, secrets, settings.remoteModel, rag::WindowsOpenAiSecrets::credentialScope);
+            return ask(provider);
+        }
+        if (settings.provider == rag::GuiProvider::Local) {
+            auto loaded = rag::openLocalLlama(settings.localModel);
+            if (auto* error = std::get_if<rag::AppError>(&loaded)) return *error;
+            return ask(*std::get<std::unique_ptr<rag::ILlmProvider>>(loaded));
+        }
+        rag::MockProvider provider;
+        return ask(provider);
+    };
+    questions.saveKey = [](std::wstring_view key) {
+        return rag::WindowsOpenAiSecrets::saveKey(key, (QString("RagBot-") + QUuid::createUuid().toString(QUuid::WithoutBraces)).toStdWString());
+    };
+    questions.removeKey = rag::WindowsOpenAiSecrets::removeKey;
+#ifdef RAG_GUI_LOCAL
+    questions.localAvailable = true;
+#endif
     rag::LibraryWindow window(open, rag::openLocalEmbeddings, reader,
-                              [](const auto& path) { return rag::isLocalStoragePath(path); });
+                              [](const auto& path) { return rag::isLocalStoragePath(path); },
+                              std::move(questions));
     window.show();
     return app.exec();
 }

@@ -8,6 +8,7 @@
 #include <chrono>
 #include <iostream>
 #include <stdexcept>
+#include <thread>
 
 namespace {
 using namespace rag;
@@ -53,6 +54,11 @@ public:
     Result<GenerationResult> generate(const GenerationRequest& request) override {
         ++calls;
         const auto start = Clock::now();
+        std::jthread cancel;
+        if (cancelOnGeneration) cancel = std::jthread([this] {
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            cancelOnGeneration->request_stop();
+        });
         auto result = inner_.generate(request);
         std::cout << "generation_ms=" << elapsedMs(start) << " sent=" << request.evidence.size() << '\n';
         if (damageQuote) {
@@ -64,6 +70,7 @@ public:
     }
     int calls = 0;
     bool damageQuote = false;
+    std::stop_source* cancelOnGeneration = nullptr;
 private:
     ILlmProvider& inner_;
 };
@@ -129,6 +136,13 @@ void run(const std::filesystem::path& demo, const std::filesystem::path& embeddi
                 "unexpected cache hit or generation count");
     }
     require(value(store->history()).size() == 4, "successful questions must be recorded");
+    std::stop_source stop;
+    observed.cancelOnGeneration = &stop;
+    auto cancelled = service.ask("Когда выполняется резервное копирование?", stop.get_token());
+    observed.cancelOnGeneration = nullptr;
+    require(std::get_if<AppError>(&cancelled) && std::get<AppError>(cancelled) == AppError::Cancelled,
+            "real generation must cancel");
+    require(value(store->history()).size() == 4, "cancelled generation reached history");
 
     // Reject a deliberately damaged model result before cache and history. Retry
     // the identical question through the unmodified generator at the same revision.

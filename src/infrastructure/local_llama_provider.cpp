@@ -50,11 +50,13 @@ public:
     }
 
     Result<GenerationResult> generate(const GenerationRequest& request) override {
+        if (request.stop.stop_requested()) return AppError::Cancelled;
         auto prompt = promptTokens(request, request.evidence.size());
         if (const auto* error = std::get_if<AppError>(&prompt)) return *error;
         auto& tokens = std::get<std::vector<llama_token>>(prompt);
         llama_memory_clear(llama_get_memory(ctx_.get()), true);
         for (std::size_t start = 0; start < tokens.size(); start += batchSize) {
+            if (request.stop.stop_requested()) return AppError::Cancelled;
             const auto size = static_cast<int>(std::min<std::size_t>(batchSize, tokens.size() - start));
             if (llama_decode(ctx_.get(), llama_batch_get_one(tokens.data() + start, size)) != 0)
                 return AppError::LocalGenerationFailed;
@@ -70,6 +72,7 @@ public:
         std::string json;
         std::string piece(128, '\0');
         for (int i = 0; i < outputTokens_; ++i) {
+            if (request.stop.stop_requested()) return AppError::Cancelled;
             auto token = llama_sampler_sample(chain.get(), ctx_.get(), -1);
             if (llama_vocab_is_eog(vocab, token)) return parseClaims(json);
             int size = llama_token_to_piece(vocab, token, piece.data(), static_cast<int>(piece.size()), 0, false);

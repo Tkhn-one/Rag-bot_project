@@ -178,6 +178,13 @@ class IRetriever {
 public:
     virtual ~IRetriever() = default;
     virtual Result<std::vector<Chunk>> retrieve(const Question& question, const LibrarySnapshot& library) const = 0;
+    virtual Result<std::vector<Chunk>> retrieve(const Question& question, const LibrarySnapshot& library,
+                                                std::stop_token stop) const {
+        if (stop.stop_requested()) return AppError::Cancelled;
+        auto result = retrieve(question, library);
+        if (stop.stop_requested()) return AppError::Cancelled;
+        return result;
+    }
 };
 
 struct ProposedClaim {
@@ -223,6 +230,7 @@ struct GenerationRequest {
     const ModelProfile& profile;
     std::span<const Chunk> evidence;
     std::span<const IndexedDocument> documents;
+    std::stop_token stop = {};
 };
 
 class IAnswerCacheStore {
@@ -255,6 +263,8 @@ public:
     virtual ~ILlmProvider() = default;
     // Local metadata for the configured provider, stable throughout an ask operation.
     virtual ModelProfile profile() const = 0;
+    // Resolve credential-dependent metadata only after remote admission.
+    virtual Result<ModelProfile> admittedProfile() const { return profile(); }
     // A provider may use a prefix of the ranked context to fit its input budget.
     virtual Result<std::size_t> evidenceCount(const GenerationRequest& request) const {
         return request.evidence.size();

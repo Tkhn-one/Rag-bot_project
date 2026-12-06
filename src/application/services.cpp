@@ -191,6 +191,7 @@ Result<ImportReport> IKnowledgeStore::importSource(const std::filesystem::path& 
 }
 
 Result<GenerationResult> ValidatingLlmProvider::generate(const GenerationRequest& request) {
+    if (request.stop.stop_requested()) return AppError::Cancelled;
     const auto count = inner_.evidenceCount(request);
     if (const auto* error = std::get_if<AppError>(&count)) {
         return *error;
@@ -202,6 +203,7 @@ Result<GenerationResult> ValidatingLlmProvider::generate(const GenerationRequest
     auto sent = request;
     sent.evidence = request.evidence.first(size);
     auto result = inner_.generate(sent);
+    if (request.stop.stop_requested()) return AppError::Cancelled;
     if (auto* generated = std::get_if<GenerationResult>(&result)) {
         generated->fromCache = false;
         generated->context.emplace();
@@ -219,6 +221,7 @@ Result<GenerationResult> ValidatingLlmProvider::generate(const GenerationRequest
 }
 
 Result<GenerationResult> CachingLlmProvider::generate(const GenerationRequest& request) {
+    if (request.stop.stop_requested()) return AppError::Cancelled;
     auto cached = cache_.lookup(request);
     if (const auto* error = std::get_if<AppError>(&cached)) {
         return *error;
@@ -229,6 +232,7 @@ Result<GenerationResult> CachingLlmProvider::generate(const GenerationRequest& r
     }
 
     auto result = validated_.generate(request);
+    if (request.stop.stop_requested()) return AppError::Cancelled;
     if (const auto* generated = std::get_if<GenerationResult>(&result)) {
         const auto saved = cache_.remember(request, *generated);
         if (const auto* error = std::get_if<AppError>(&saved)) {
@@ -238,7 +242,8 @@ Result<GenerationResult> CachingLlmProvider::generate(const GenerationRequest& r
     return result;
 }
 
-Result<Answer> RagService::ask(std::string text) {
+Result<Answer> RagService::ask(std::string text, std::stop_token stop) {
+    if (stop.stop_requested()) return AppError::Cancelled;
     const auto question = Question::fromText(text);
     if (const auto* error = std::get_if<AppError>(&question)) {
         return *error;
@@ -247,13 +252,14 @@ Result<Answer> RagService::ask(std::string text) {
     const auto& query = std::get<Question>(question);
     const auto profile = provider_.profile();
     if (profile.processing == ProcessingType::Remote) {
-        return store_.runRemoteQuestion([&] { return askWithProfile(text, query, profile); });
+        return store_.runRemoteQuestion([&] { return askWithProfile(text, query, profile, stop); });
     }
-    return askWithProfile(text, query, profile);
+    return askWithProfile(text, query, profile, stop);
 }
 
 Result<Answer> RagService::askWithProfile(const std::string& text, const Question& query,
-                                         const ModelProfile& profile) {
+                                         const ModelProfile& configuredProfile, std::stop_token stop) {
+    if (stop.stop_requested()) return AppError::Cancelled;
     const auto snapshot = store_.snapshot();
     if (const auto* error = std::get_if<AppError>(&snapshot)) {
         return *error;
@@ -261,14 +267,22 @@ Result<Answer> RagService::askWithProfile(const std::string& text, const Questio
 
     const auto& library = std::get<LibrarySnapshot>(snapshot);
     const auto& documents = library.documents;
-    if (profile.processing == ProcessingType::Remote &&
+    if (configuredProfile.processing == ProcessingType::Remote &&
         (library.policy != DocumentPolicy::AllowRemote ||
          !std::ranges::all_of(documents, [](const IndexedDocument& document) {
              return document.policy() == DocumentPolicy::AllowRemote;
          }))) {
         return AppError::RemoteProcessingDenied;
     }
+    auto profile = configuredProfile;
+    if (profile.processing == ProcessingType::Remote) {
+        if (stop.stop_requested()) return AppError::Cancelled;
+        auto admitted = provider_.admittedProfile();
+        if (const auto* error = std::get_if<AppError>(&admitted)) return *error;
+        profile = std::get<ModelProfile>(std::move(admitted));
+    }
     const auto complete = [&](Answer answer) -> Result<Answer> {
+        if (stop.stop_requested()) return AppError::Cancelled;
         if (history_) {
             const auto saved = history_->appendHistory(text, library.revision, profile, answer);
             if (const auto* error = std::get_if<AppError>(&saved)) {
@@ -281,7 +295,7 @@ Result<Answer> RagService::askWithProfile(const std::string& text, const Questio
         return complete(Answer({}, false, std::vector<DocumentId>{}));
     }
 
-    const auto retrieved = retriever_.retrieve(query, library);
+    const auto retrieved = retriever_.retrieve(query, library, stop);
     if (const auto* error = std::get_if<AppError>(&retrieved)) {
         return *error;
     }
@@ -290,7 +304,7 @@ Result<Answer> RagService::askWithProfile(const std::string& text, const Questio
         return complete(Answer({}, false, std::vector<DocumentId>{}));
     }
 
-    const GenerationRequest request{query, library.revision, profile, evidence, documents};
+    const GenerationRequest request{query, library.revision, profile, evidence, documents, stop};
     const auto proposed = provider_.generate(request);
     if (const auto* error = std::get_if<AppError>(&proposed)) {
         return *error;

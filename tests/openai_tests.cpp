@@ -95,9 +95,11 @@ class FixtureRetriever final : public IRetriever {
 public:
     mutable int reads = 0;
     bool allChunks = false;
+    std::function<void()> duringSearch;
 
     Result<std::vector<Chunk>> retrieve(const Question&, const LibrarySnapshot& library) const override {
         ++reads;
+        if (duringSearch) duringSearch();
         std::vector<Chunk> result;
         for (const auto& document : library.documents) {
             const auto chunks = document.chunks();
@@ -115,7 +117,14 @@ struct Scenario {
     CountingCache cache{store};
     FakeTransport transport;
     FakeSecrets secrets;
-    RemoteApiProvider remote{transport, secrets, std::string(RemoteApiProvider::defaultModel), "fixture"};
+    int scopeReads = 0;
+    Result<std::string> scope = std::string("fixture");
+    std::function<void()> beforeScope;
+    RemoteApiProvider remote{transport, secrets, std::string(RemoteApiProvider::defaultModel), [this] {
+        ++scopeReads;
+        if (beforeScope) beforeScope();
+        return scope;
+    }};
     ValidatingLlmProvider validating{remote};
     CachingLlmProvider caching{validating, cache};
     RagService rag{store, retriever, caching, &store};
@@ -182,16 +191,22 @@ void requestAndPrivacy() {
     value(store->setLibraryPolicy(DocumentPolicy::AllowRemote), "grant library");
     requireError(test.rag.ask(question), AppError::RemoteProcessingDenied, "closed second document");
     require(test.retriever.reads == 0 && test.cache.reads == 0 && test.cache.writes == 0 &&
-                test.transport.calls == 0 && test.secrets.reads == 0 && value(store->history(), "history").empty(),
+                test.transport.calls == 0 && test.secrets.reads == 0 && test.scopeReads == 0 && value(store->history(), "history").empty(),
             "privacy denial must precede retrieval, cache, credentials and HTTP");
     allowRemote(*store);
+    test.scope = AppError::ApiKeyMissing;
+    requireError(test.rag.ask(question), AppError::ApiKeyMissing, "admitted credential scope failure");
+    require(test.scopeReads == 1 && test.retriever.reads == 0 && test.cache.reads == 0 &&
+                test.secrets.reads == 0 && test.transport.calls == 0,
+            "credential scope failure must stop before retrieval, cache, key and HTTP");
+    test.scope = std::string("fixture");
 
     const auto snapshot = value(store->snapshot(), "snapshot");
     value(store->appendHistory("history-canary", snapshot.revision, test.remote.profile(), Answer{}), "seed history");
     test.transport.reply = generated("answered", validClaims());
     verifyAnswer(value(test.rag.ask(question), "remote answer"), false);
     require(test.retriever.reads == 1 && test.cache.reads == 1 && test.cache.writes == 1 &&
-                test.secrets.reads == 1 && test.transport.calls == 1 && test.transport.sawFixtureKey,
+                test.scopeReads == 2 && test.secrets.reads == 1 && test.transport.calls == 1 && test.transport.sawFixtureKey,
             "a cache miss must read the key and call the transport exactly once");
     require(test.transport.url == "https://api.openai.com/v1/responses", "production endpoint must be fixed");
 
@@ -225,8 +240,27 @@ void requestAndPrivacy() {
 
     value(store->setDocumentPolicy(2, DocumentPolicy::LocalOnly), "revoke DOCX");
     requireError(test.rag.ask(question), AppError::RemoteProcessingDenied, "revoked document");
-    require(test.retriever.reads == 1 && test.cache.reads == 1 && test.transport.calls == 1 && test.secrets.reads == 1,
+    require(test.retriever.reads == 1 && test.cache.reads == 1 && test.transport.calls == 1 && test.secrets.reads == 1 && test.scopeReads == 2,
             "revocation must block even a previously answered question before cache lookup");
+    allowRemote(*store);
+    std::stop_source stop;
+    test.transport.duringPost = [&] { stop.request_stop(); };
+    const auto before = value(store->history(), "before cancelled HTTP").size();
+    const auto writes = test.cache.writes;
+    requireError(test.rag.ask(otherQuestion, stop.get_token()), AppError::Cancelled, "cancelled HTTP completion");
+    require(value(store->history(), "after cancelled HTTP").size() == before && test.cache.writes == writes,
+            "cancelled transport may not publish answer");
+    test.transport.duringPost = {};
+    std::stop_source searchStop;
+    test.retriever.duringSearch = [&] { searchStop.request_stop(); };
+    const auto searchCalls = test.transport.calls;
+    requireError(test.rag.ask(otherQuestion, searchStop.get_token()), AppError::Cancelled, "cancelled search");
+    require(test.transport.calls == searchCalls && test.cache.writes == writes &&
+            value(store->history(), "after cancelled search").size() == before, "cancelled search may not generate or publish");
+    test.retriever.duringSearch = {};
+    const auto calls = test.transport.calls;
+    require(!value(test.rag.ask(otherQuestion), "retry cancelled HTTP").fromCache() && test.transport.calls == calls + 1,
+            "cancelled HTTP may not populate cache");
 }
 
 void rejectedResponses() {
@@ -345,12 +379,16 @@ void policyRace(const std::filesystem::path& path) {
     require(value(policies->setDocumentPolicy(2, DocumentPolicy::LocalOnly), "commit revocation"),
             "the document policy must change on the second connection");
     requireError(test.rag.ask(question), AppError::RemoteProcessingDenied, "revocation committed first");
-    require(test.retriever.reads == 0 && test.cache.reads == 0 && test.secrets.reads == 0 && test.transport.calls == 0,
+    require(test.retriever.reads == 0 && test.cache.reads == 0 && test.secrets.reads == 0 && test.transport.calls == 0 && test.scopeReads == 0,
             "a committed revocation must prevent retrieval, cache, key reads and HTTP");
     value(policies->setDocumentPolicy(2, DocumentPolicy::AllowRemote), "restore permission");
 
     // Both write attempts run at known points on a second connection, without thread scheduling.
     // Before the fix the first write could commit after admission but before the HTTP call.
+    test.beforeScope = [&] {
+        requireError(policies->setDocumentPolicy(2, DocumentPolicy::LocalOnly), AppError::LibraryBusy,
+                     "revocation during credential scope resolution must find the library busy");
+    };
     test.secrets.beforeRead = [&] {
         requireError(policies->setDocumentPolicy(2, DocumentPolicy::LocalOnly), AppError::LibraryBusy,
                      "document revocation before dispatch must find the library busy");
@@ -371,6 +409,7 @@ void policyRace(const std::filesystem::path& path) {
     require(test.cache.reads == 1 && test.transport.calls == 1, "a later closed question must skip cache and HTTP");
 
     value(policies->setLibraryPolicy(DocumentPolicy::AllowRemote), "allow timeout fixture");
+    test.beforeScope = {};
     test.secrets.beforeRead = {};
     test.transport.duringPost = {};
     test.transport.reply = AppError::RemoteTimeout;

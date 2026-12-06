@@ -89,7 +89,42 @@ Result<std::string> WindowsOpenAiSecrets::openAiKey() const {
     return source_ == ApiKeySource::DevelopmentEnvironment ? developmentKey() : credentialManagerKey();
 }
 
+Result<bool> WindowsOpenAiSecrets::saveKey(std::wstring_view key, std::wstring_view scope) {
+    if (key.empty() || key.size() > CRED_MAX_CREDENTIAL_BLOB_SIZE / sizeof(wchar_t) ||
+        key.find_first_not_of(L"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~+/=") != key.npos)
+        return AppError::ApiKeyUnavailable;
+    std::wstring name(scope);
+    CREDENTIALW credential{};
+    credential.Type = CRED_TYPE_GENERIC;
+    credential.TargetName = const_cast<wchar_t*>(L"Rag-bot/OpenAI");
+    credential.CredentialBlobSize = static_cast<DWORD>(key.size() * sizeof(wchar_t));
+    credential.CredentialBlob = reinterpret_cast<BYTE*>(const_cast<wchar_t*>(key.data()));
+    credential.Persist = CRED_PERSIST_LOCAL_MACHINE;
+    credential.UserName = name.data();
+    if (!CredWriteW(&credential, 0)) return AppError::ApiKeyUnavailable;
+    return true;
+}
+
+Result<bool> WindowsOpenAiSecrets::removeKey() {
+    if (CredDeleteW(L"Rag-bot/OpenAI", CRED_TYPE_GENERIC, 0) || GetLastError() == ERROR_NOT_FOUND) return true;
+    return AppError::ApiKeyUnavailable;
+}
+
+Result<std::string> WindowsOpenAiSecrets::credentialScope() {
+    PCREDENTIALW raw = nullptr;
+    if (!CredReadW(L"Rag-bot/OpenAI", CRED_TYPE_GENERIC, 0, &raw))
+        return GetLastError() == ERROR_NOT_FOUND ? AppError::ApiKeyMissing : AppError::ApiKeyUnavailable;
+    const std::unique_ptr<CREDENTIALW, decltype(&CredFree)> credential(raw, CredFree);
+    if (credential->CredentialBlob) SecureZeroMemory(credential->CredentialBlob, credential->CredentialBlobSize);
+    if (!credential->UserName || !std::wstring_view(credential->UserName).starts_with(L"RagBot-"))
+        return std::string("windows:default");
+    auto scope = encodeUtf8(credential->UserName);
+    if (!scope) return AppError::ApiKeyUnavailable;
+    return std::move(*scope);
+}
+
 Result<HttpResponse> WinHttpTransport::post(const HttpRequest& request) {
+    if (request.stop.stop_requested()) return AppError::Cancelled;
     if (request.url != RemoteApiProvider::endpoint || !std::in_range<DWORD>(request.jsonBody.size())) {
         return AppError::RemoteHttpError;
     }
@@ -114,7 +149,9 @@ Result<HttpResponse> WinHttpTransport::post(const HttpRequest& request) {
     const auto sendError = sent ? AppError::RemoteNetworkError : networkError();
     SecureZeroMemory(headers.data(), headers.size() * sizeof(wchar_t));
     if (!sent) return sendError;
+    if (request.stop.stop_requested()) return AppError::Cancelled;
     if (!WinHttpReceiveResponse(call.get(), nullptr)) return networkError();
+    if (request.stop.stop_requested()) return AppError::Cancelled;
 
     DWORD status = 0;
     DWORD size = sizeof(status);
@@ -128,6 +165,7 @@ Result<HttpResponse> WinHttpTransport::post(const HttpRequest& request) {
     constexpr std::size_t maxResponseBytes = 1024 * 1024;
     std::array<char, 8192> buffer;
     while (std::chrono::steady_clock::now() < deadline) {
+        if (request.stop.stop_requested()) return AppError::Cancelled;
         DWORD received = 0;
         if (!WinHttpReadData(call.get(), buffer.data(), static_cast<DWORD>(buffer.size()), &received)) {
             return networkError();

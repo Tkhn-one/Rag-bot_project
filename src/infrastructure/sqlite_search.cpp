@@ -79,8 +79,9 @@ Result<std::vector<Key>> lexicalRanks(sqlite3* db, const Question& question, int
 }
 
 Result<std::vector<Key>> vectorRanks(sqlite3* db, const IEmbeddingProvider& provider, const Question& question,
-                                     std::size_t limit, std::size_t expectedCount) {
+                                     std::size_t limit, std::size_t expectedCount, std::stop_token stop) {
     auto result = normalized(provider, question.text(), EmbeddingInput::Query);
+    if (stop.stop_requested()) return AppError::Cancelled;
     if (const auto* error = std::get_if<AppError>(&result)) return *error;
     const auto& query = std::get<std::vector<float>>(result);
     auto stmt = prepare(db, "SELECT document_id,line,model,dimension,vector FROM embeddings");
@@ -90,6 +91,7 @@ Result<std::vector<Key>> vectorRanks(sqlite3* db, const IEmbeddingProvider& prov
     std::size_t count = 0;
     int status;
     while ((status = sqlite3_step(stmt.get())) == SQLITE_ROW) {
+        if (stop.stop_requested()) return AppError::Cancelled;
         ++count;
         const auto* bytes = static_cast<const unsigned char*>(sqlite3_column_blob(stmt.get(), 4));
         if (!bytes || readText(stmt.get(), 2) != model ||
@@ -194,7 +196,20 @@ Result<bool> SqliteKnowledgeStore::configureSearch(const IEmbeddingProvider* pro
 }
 
 Result<std::vector<Chunk>> SqliteKnowledgeStore::retrieve(const Question& question, const LibrarySnapshot& library) const {
+    return retrieve(question, library, {});
+}
+
+Result<std::vector<Chunk>> SqliteKnowledgeStore::retrieve(const Question& question, const LibrarySnapshot& library,
+                                                         std::stop_token stop) const {
+    if (stop.stop_requested()) return AppError::Cancelled;
     auto* db = database_.get();
+    struct ProgressGuard {
+        sqlite3* db;
+        ~ProgressGuard() { sqlite3_progress_handler(db, 0, nullptr, nullptr); }
+    } guard{db};
+    sqlite3_progress_handler(db, 1000, [](void* token) {
+        return static_cast<std::stop_token*>(token)->stop_requested() ? 1 : 0;
+    }, &stop);
     // The active cursor pins the read transaction across both rankings. Never mix a newer index with an admitted snapshot.
     auto version = sql::prepare(db, "SELECT library_id,revision FROM library WHERE id=1");
     if (!version || sqlite3_step(version.get()) != SQLITE_ROW) return AppError::StoreReadFailed;
@@ -205,12 +220,13 @@ Result<std::vector<Chunk>> SqliteKnowledgeStore::retrieve(const Question& questi
     if (const auto* error = std::get_if<AppError>(&match)) return *error;
     if (!std::get<bool>(match)) return AppError::SearchProfileMismatch;
     const auto lexical = lexicalRanks(db, question, settings_.candidates);
+    if (stop.stop_requested()) return AppError::Cancelled;
     if (const auto* error = std::get_if<AppError>(&lexical)) return *error;
     Result<std::vector<Key>> semantic = std::vector<Key>{};
     if (embeddings_) {
         std::size_t expectedCount = 0;
         for (const auto& document : library.documents) expectedCount += document.chunks().size();
-        semantic = vectorRanks(db, *embeddings_, question, settings_.candidates, expectedCount);
+        semantic = vectorRanks(db, *embeddings_, question, settings_.candidates, expectedCount, stop);
     }
     if (const auto* error = std::get_if<AppError>(&semantic)) return *error;
     std::vector<Chunk> chunks;

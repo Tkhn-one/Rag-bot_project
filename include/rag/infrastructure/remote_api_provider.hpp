@@ -8,6 +8,7 @@ struct HttpRequest {
     std::string_view url;
     std::string_view bearerToken;
     std::string_view jsonBody;
+    std::stop_token stop = {};
 };
 
 struct HttpResponse {
@@ -35,7 +36,12 @@ public:
     RemoteApiProvider(IHttpTransport& transport, const ISecretStore& secrets, std::string modelId,
                       std::string credentialScope);
 
+    using ResolveScope = std::function<Result<std::string>()>;
+    RemoteApiProvider(IHttpTransport& transport, const ISecretStore& secrets, std::string modelId,
+                      ResolveScope resolveScope);
+
     ModelProfile profile() const override { return profile_; }
+    Result<ModelProfile> admittedProfile() const override;
     Result<std::size_t> evidenceCount(const GenerationRequest& request) const override;
     Result<GenerationResult> generate(const GenerationRequest& request) override;
 
@@ -43,6 +49,7 @@ private:
     IHttpTransport& transport_;
     const ISecretStore& secrets_;
     ModelProfile profile_;
+    ResolveScope resolveScope_;
 };
 
 enum class ApiKeySource { CredentialManager, DevelopmentEnvironment };
@@ -51,6 +58,9 @@ class WindowsOpenAiSecrets final : public ISecretStore {
 public:
     explicit WindowsOpenAiSecrets(ApiKeySource source) : source_(source) {}
     Result<std::string> openAiKey() const override;
+    static Result<bool> saveKey(std::wstring_view key, std::wstring_view scope);
+    static Result<bool> removeKey();
+    static Result<std::string> credentialScope();
 
 private:
     ApiKeySource source_;

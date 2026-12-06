@@ -24,6 +24,7 @@ class ValidatingLlmProvider final : public ILlmProvider {
 public:
     explicit ValidatingLlmProvider(ILlmProvider& inner) : inner_(inner) {}
     ModelProfile profile() const override { return inner_.profile(); }
+    Result<ModelProfile> admittedProfile() const override { return inner_.admittedProfile(); }
     Result<GenerationResult> generate(const GenerationRequest& request) override;
 
 private:
@@ -35,6 +36,7 @@ public:
     CachingLlmProvider(ValidatingLlmProvider& validated, IAnswerCacheStore& cache)
         : validated_(validated), cache_(cache) {}
     ModelProfile profile() const override { return validated_.profile(); }
+    Result<ModelProfile> admittedProfile() const override { return validated_.admittedProfile(); }
     Result<GenerationResult> generate(const GenerationRequest& request) override;
 
 private:
@@ -48,10 +50,11 @@ public:
                ILlmProvider& provider, IHistoryStore* history = nullptr)
         : store_(store), retriever_(retriever), provider_(provider), history_(history) {}
 
-    Result<Answer> ask(std::string question);
+    Result<Answer> ask(std::string question, std::stop_token stop = {});
 
 private:
-    Result<Answer> askWithProfile(const std::string& text, const Question& query, const ModelProfile& profile);
+    Result<Answer> askWithProfile(const std::string& text, const Question& query, const ModelProfile& profile,
+                                  std::stop_token stop);
 
     const IKnowledgeStore& store_;
     const IRetriever& retriever_;
