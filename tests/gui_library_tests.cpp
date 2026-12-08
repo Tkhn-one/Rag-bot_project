@@ -327,16 +327,21 @@ int main(int argc, char** argv) {
         table->selectRow(newRow);
         QTimer confirm;
         confirm.setInterval(10);
-        QObject::connect(&confirm, &QTimer::timeout, &window, [] {
+        bool contextExplained = false;
+        QObject::connect(&confirm, &QTimer::timeout, &window, [&] {
             for (auto* widget : QApplication::topLevelWidgets()) {
-                if (auto* box = qobject_cast<QMessageBox*>(widget); box && box->isVisible())
+                if (auto* box = qobject_cast<QMessageBox*>(widget); box && box->isVisible()) {
+                    contextExplained = box->text().contains("модели передавали фрагменты") &&
+                        box->text().contains("и ответов без ссылки на него");
                     box->button(QMessageBox::Yes)->click();
+                }
             }
         });
         confirm.start();
         click(remove, remove->rect().center());
         waitUntil([&] { return !window.isBusy(); });
         confirm.stop();
+        require(contextExplained, "deletion confirmation explains that uncited context is included");
         require(table->rowCount() == 2, "confirmed deletion removes the document");
         std::cout << "Mixed folder, cancellation, persistence, update and confirmed deletion verified.\n";
         return 0;

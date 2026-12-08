@@ -598,8 +598,12 @@ void LibraryWindow::removeDocument() {
         bool confirmed = false;
         const bool unknown = preview.unknown.history || preview.unknown.cache;
         QMetaObject::invokeMethod(this, [this, preview, unknown, &confirmed] {
-            const auto message = unknown ? "Удаление заблокировано. Записи с неизвестным контекстом: " + counts(preview.unknown) + "\nОчистить эти записи отдельно?"
-                                         : "Удалить все версии документа и связанные ответы?\n" + counts(preview.linked);
+            const auto message = unknown
+                ? "Удаление заблокировано. Записи с неизвестным контекстом: " + counts(preview.unknown) +
+                      "\nОчистить эти записи отдельно?"
+                : "Удалить все версии выбранного документа?\n\n"
+                  "Из истории и кэша также будут удалены записи, для которых модели передавали фрагменты этого "
+                  "документа. Это касается и ответов без ссылки на него.\n\n" + counts(preview.linked);
             confirmed = confirm(this, "Подтверждение", message);
         }, Qt::BlockingQueuedConnection);
         if (!confirmed || stop.stop_requested()) return;
