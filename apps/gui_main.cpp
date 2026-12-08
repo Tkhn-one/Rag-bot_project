@@ -6,7 +6,10 @@
 #include "rag/infrastructure/local_llama_provider.hpp"
 #include "rag/infrastructure/remote_api_provider.hpp"
 #include <QApplication>
+#include <QDir>
+#include <QFileInfo>
 #include <QUuid>
+
 
 int main(int argc, char** argv) {
     QApplication app(argc, argv);
@@ -48,12 +51,20 @@ int main(int argc, char** argv) {
         return rag::WindowsOpenAiSecrets::saveKey(key, (QString("RagBot-") + QUuid::createUuid().toString(QUuid::WithoutBraces)).toStdWString());
     };
     questions.removeKey = rag::WindowsOpenAiSecrets::removeKey;
+    const QDir applicationDir(QCoreApplication::applicationDirPath());
+    const auto bundledModel = [&](const QString& fileName) {
+        const auto path = applicationDir.filePath("models/" + fileName);
+        return QFileInfo(path).isFile() ? path : QString{};
+    };
+    rag::GuiModelPaths models;
+    models.embeddings = bundledModel("Qwen3-Embedding-0.6B-Q8_0.gguf");
 #ifdef RAG_GUI_LOCAL
     questions.localAvailable = true;
+    models.generator = bundledModel("Qwen3-4B-Q4_K_M.gguf");
 #endif
     rag::LibraryWindow window(open, rag::openLocalEmbeddings, reader,
                               [](const auto& path) { return rag::isLocalStoragePath(path); },
-                              std::move(questions));
+                              std::move(questions), std::move(models));
     window.show();
     return app.exec();
 }

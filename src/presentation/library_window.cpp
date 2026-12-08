@@ -42,9 +42,10 @@ std::filesystem::path pathOf(const QString& path) { return path.toStdWString(); 
 }
 
 LibraryWindow::LibraryWindow(OpenLibrary open, OpenEmbeddings embeddings, const IDocumentReader& reader,
-                             IsLocalPath isLocal, GuiQuestionServices questions)
+                             IsLocalPath isLocal, GuiQuestionServices questions, GuiModelPaths models)
     : open_(std::move(open)), openEmbeddings_(std::move(embeddings)), isLocal_(std::move(isLocal)),
-      questions_(std::move(questions)), reader_(reader) {
+      questions_(std::move(questions)), reader_(reader), model_(std::move(models.embeddings)),
+      localModel_(std::move(models.generator)) {
     setWindowTitle("RagBot — Библиотека");
     resize(1040, 700);
     setMinimumSize(760, 500);
@@ -131,6 +132,7 @@ LibraryWindow::LibraryWindow(OpenLibrary open, OpenEmbeddings embeddings, const 
     provider_->addItem("OpenAI API", static_cast<int>(GuiProvider::OpenAI));
     if (questions_.localAvailable) {
         provider_->addItem("Локальная Qwen3-4B", static_cast<int>(GuiProvider::Local));
+        if (!localModel_.isEmpty()) provider_->setCurrentIndex(provider_->findData(static_cast<int>(GuiProvider::Local)));
     }
     settings->addWidget(provider_);
     remoteModel_ = new QLineEdit("gpt-5.4-mini-2026-03-17");

@@ -1,0 +1,31 @@
+RagBot uses the following third-party components.
+
+Qt Base 6.10.3: Copyright The Qt Company Ltd. and contributors.
+Qt libraries are used under LGPL-3.0 with dynamically linked,
+replaceable DLLs and plugins. You may replace the Qt DLLs and plugins
+with interface-compatible modified builds and reverse engineer the
+application to debug those modifications. The Qt entry point exception
+and Qt third-party notices are documented in the included qtbase
+source and SPDX bill of materials. GNU GPL and LGPL texts are in
+qtbase/LICENSES. The official SDK binaries are copied without patching.
+https://doc.qt.io/qt-6.10/lgpl.html
+https://download.qt.io/archive/qt/6.10/6.10.3/submodules/
+
+Microsoft Visual C++ 2022 runtime: Copyright Microsoft Corporation.
+App-local Microsoft.VC143.CRT files come from the x64 Visual Studio
+redistribution directory and are subject to the Microsoft license terms.
+https://learn.microsoft.com/en-us/visualstudio/releases/2022/redistribution
+
+PDFium 160.0.8165.0 (bblanchon PDFium binaries): see pdfium/LICENSE
+and pdfium/licenses for PDFium and the bundled third-party components.
+https://github.com/bblanchon/pdfium-binaries/releases/tag/chromium%2F8165
+
+SQLite 3.54.1: public domain. https://sqlite.org/copyright.html
+miniz 3.1.2, pugixml 1.16, nlohmann/json 3.12.0, llama.cpp b6500:
+see the corresponding license files in this directory.
+
+Qwen3-Embedding-0.6B Q8_0 and, in FAT, Qwen3-4B Q4_K_M are official
+Qwen GGUF weights, included unchanged under Apache-2.0. See
+Qwen-Apache-2.0.txt and the upstream model cards for attribution.
+https://huggingface.co/Qwen/Qwen3-Embedding-0.6B-GGUF/tree/370f27d7550e0def9b39c1f16d3fbaa13aa67728
+https://huggingface.co/Qwen/Qwen3-4B-GGUF/tree/a9a60d009fa7ff9606305047c2bf77ac25dbec49

@@ -44,11 +44,15 @@ struct GuiQuestionServices {
     std::function<Result<bool>()> removeKey;
     bool localAvailable = false;
 };
+struct GuiModelPaths {
+    QString embeddings;
+    QString generator;
+};
 
 class LibraryWindow final : public QMainWindow {
 public:
     LibraryWindow(OpenLibrary open, OpenEmbeddings embeddings, const IDocumentReader& reader, IsLocalPath isLocal,
-                  GuiQuestionServices questions = {});
+                  GuiQuestionServices questions = {}, GuiModelPaths models = {});
     ~LibraryWindow() override;
     void openPath(QString path, bool create);
     void importFiles(QStringList files, QString folder = {});

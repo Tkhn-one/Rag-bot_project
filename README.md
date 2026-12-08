@@ -67,7 +67,33 @@ $env:QT_PLUGIN_PATH = (Resolve-Path build/qt-sdk/plugins).Path
 
 Поиск и генерация выполняются в рабочем потоке. Отмена не записывает незавершённый ответ. При синхронном WinHTTP отмена проверяется между вызовами: текущий блокирующий вызов может завершиться по сетевому таймауту, уже отправленный запрос отозвать нельзя. Живой OpenAI проверяется отдельно при согласованном доступе.
 
-Для локальной разработки можно разместить DLL и платформенный плагин рядом с EXE командой `build\qt-sdk\bin\windeployqt.exe --release --no-compiler-runtime --no-translations build\Release\rag_gui.exe`. Самостоятельные архивы THIN/FAT, лицензии и испытания на чистых ОС относятся к шагу 3.
+### Переносимые поставки Windows x64 (этап 5, шаг 3)
+
+Распакуйте ZIP целиком и запустите `RagBot.exe` двойным щелчком. Краткая инструкция находится в `START.txt`. Обе поставки автоматически находят эмбеддинги в `models/` рядом с EXE, а FAT при запуске выбирает комплектную локальную модель. Параметры ручного выбора GGUF доступны в интерфейсе. Поставки используют Windows x64 и процессор с AVX2. Целевые ОС для приёмки — Windows 10 1809 или новее и Windows 11.
+
+Упаковка выполняется из двух готовых Release-сборок с `BUILD_GUI=ON` и `RAG_LLAMA_ARCHIVE`. Для THIN установите `WITH_LOCAL_LLM=OFF`, для FAT — `ON`. Выполните сборку и CTest в обоих каталогах. Подготовьте [исходники qtbase 6.10.3 (.tar.xz)](https://download.qt.io/archive/qt/6.10/6.10.3/submodules/qtbase-everywhere-src-6.10.3.tar.xz), [текст Apache-2.0](https://www.apache.org/licenses/LICENSE-2.0.txt) и GGUF из разделов ниже. Путь к x64 `Microsoft.VC143.CRT` указывает на каталог распространяемых файлов установленного MSVC 2022.
+
+```powershell
+cmake --build build --config Release
+cmake --build build/local-fat --config Release
+ctest --test-dir build -C Release --output-on-failure
+ctest --test-dir build/local-fat -C Release --output-on-failure
+
+$package = @{
+    CrtDir = (Join-Path $env:VCToolsRedistDir 'x64/Microsoft.VC143.CRT')
+    QtSourceArchive = 'C:/Packages/qtbase-everywhere-src-6.10.3.tar.xz'
+    ApacheLicense = 'C:/Packages/Apache-2.0.txt'
+    EmbeddingModel = 'C:/Models/Qwen3-Embedding-0.6B-Q8_0.gguf'
+}
+.\packaging\package-windows.ps1 @package -BuildDir build
+.\packaging\package-windows.ps1 @package -BuildDir build/local-fat -GenerationModel 'C:/Models/Qwen3-4B-Q4_K_M.gguf'
+```
+
+Скрипт проверяет контрольные суммы входных файлов, запускает `windeployqt`, кладёт рядом с EXE распространяемые DLL MSVC и PDFium и добавляет демо, лицензии и соответствующие исходники Qt. Системную ICU предоставляет целевая Windows. ZIP создаются в `build/packages`, их SHA-256 выводится после упаковки. Для нового набора можно передать отдельный `-OutputDir`.
+
+Для приёмки запустите оба архива на двух чистых системах, Windows 10 и 11 x64, под обычным пользователем, без Qt, Visual Studio и отдельно установленного VC++ Redistributable. Распакуйте в локальную папку с кириллицей и пробелами. При отключённой сети импортируйте папку `demo` в новую библиотеку в каждом издании. В THIN задайте вопрос в режиме «Тестовый поиск», в FAT используйте локальную Qwen3-4B. Закройте окно, снова запустите EXE и откройте ту же базу. Проверьте четыре документа, запись истории и переход к цитате. Фактический результат указан в [плане этапа 5](docs/ROADMAP.md).
+
+### Сборка ядра и CLI
 
 Нужны MSVC из Visual Studio Build Tools 2022, Windows SDK и CMake 3.21 или новее. Откройте Developer PowerShell или Developer Command Prompt для Visual Studio 2022. Перед сборкой перейдите в папку проекта, где находится `CMakeLists.txt`. Команда `cmake -S .` использует текущую папку как источник. В Developer Command Prompt для перехода можно использовать `cd /d "C:\Projects\Rag-bot"`, подставив свой путь.
 
