@@ -1,5 +1,6 @@
 #include "rag/presentation/library_window.hpp"
 #include "rag/presentation/cli.hpp"
+#include <QApplication>
 #include <QCloseEvent>
 #include <QFileDialog>
 #include <QFileInfo>
@@ -7,6 +8,7 @@
 #include <QLabel>
 #include <QListWidget>
 #include <QMessageBox>
+#include <QMouseEvent>
 #include <QProgressBar>
 #include <QPushButton>
 #include <QTableWidget>
@@ -24,6 +26,9 @@
 #include <QUrl>
 #include <QTabWidget>
 #include <QSplitter>
+#include <QSignalBlocker>
+#include <QTimer>
+#include <QToolTip>
 #include <algorithm>
 
 namespace rag {
@@ -39,6 +44,59 @@ QString counts(ContextCounts c) {
     return QStringLiteral("История: %1; кэш: %2").arg(c.history).arg(c.cache);
 }
 std::filesystem::path pathOf(const QString& path) { return path.toStdWString(); }
+bool confirm(QWidget* parent, const QString& title, const QString& message) {
+    QMessageBox box(QMessageBox::Question, title, message, QMessageBox::Yes | QMessageBox::No, parent);
+    box.setOption(QMessageBox::Option::DontUseNativeDialog);
+    box.button(QMessageBox::Yes)->setText("Да");
+    box.button(QMessageBox::No)->setText("Нет");
+    box.setDefaultButton(QMessageBox::No);
+    box.setEscapeButton(QMessageBox::No);
+    return box.exec() == QMessageBox::Yes;
+}
+
+class DocumentTable final : public QTableWidget {
+public:
+    DocumentTable() : QTableWidget(0, 5) {
+        viewport()->setMouseTracking(true);
+        hoverTimer_.setSingleShot(true);
+        hoverTimer_.setTimerType(Qt::PreciseTimer);
+        hoverTimer_.setInterval(1000);
+        connect(&hoverTimer_, &QTimer::timeout, this, [this] {
+            if (hovered_.isValid()) {
+                // Qt hides the tip 300 ms after the pointer leaves this rectangle.
+                QToolTip::showText(hoverPosition_, hovered_.data(Qt::ToolTipRole).toString(),
+                                   viewport(), visualRect(hovered_));
+            }
+        });
+    }
+
+protected:
+    bool viewportEvent(QEvent* event) override {
+        if (event->type() == QEvent::ToolTip) {
+            event->ignore();
+            return true;
+        }
+        if (event->type() == QEvent::MouseMove || event->type() == QEvent::Enter) {
+            const auto* pointer = static_cast<QSinglePointEvent*>(event);
+            hoverPosition_ = pointer->globalPosition().toPoint();
+            const auto cell = indexAt(pointer->position().toPoint());
+            if (cell != hovered_) {
+                hoverTimer_.stop();
+                hovered_ = cell;
+                if (hovered_.isValid()) hoverTimer_.start();
+            }
+        } else if (event->type() == QEvent::Leave || event->type() == QEvent::Hide) {
+            hoverTimer_.stop();
+            hovered_ = QModelIndex{};
+        }
+        return QTableWidget::viewportEvent(event);
+    }
+
+private:
+    QTimer hoverTimer_;
+    QPersistentModelIndex hovered_;
+    QPoint hoverPosition_;
+};
 }
 
 LibraryWindow::LibraryWindow(OpenLibrary open, OpenEmbeddings embeddings, const IDocumentReader& reader,
@@ -109,7 +167,7 @@ LibraryWindow::LibraryWindow(OpenLibrary open, OpenEmbeddings embeddings, const 
     button(actions, "Удалить", [this] { removeDocument(); }, true);
     actions->addStretch();
     layout->addLayout(actions);
-    documents_ = new QTableWidget(0, 5);
+    documents_ = new DocumentTable;
     documents_->setObjectName("documents");
     documents_->setHorizontalHeaderLabels({"ID", "Документ", "Фрагменты", "Статус", "Приватность"});
     documents_->horizontalHeader()->setSectionResizeMode(1, QHeaderView::Stretch);
@@ -155,8 +213,7 @@ LibraryWindow::LibraryWindow(OpenLibrary open, OpenEmbeddings embeddings, const 
         else report("Ключ сохранён в Windows Credential Manager.");
     }, false);
     button(settings, "Удалить ключ", [this] {
-        if (!questions_.removeKey || QMessageBox::question(this, "OpenAI", "Удалить сохранённый API-ключ?",
-            QMessageBox::Yes | QMessageBox::No, QMessageBox::No) != QMessageBox::Yes) return;
+        if (!questions_.removeKey || !confirm(this, "OpenAI", "Удалить сохранённый API-ключ?")) return;
         const auto result = questions_.removeKey();
         if (auto* error = std::get_if<AppError>(&result)) report(errorText(*error));
         else report("Ключ удалён.");
@@ -224,9 +281,11 @@ LibraryWindow::LibraryWindow(OpenLibrary open, OpenEmbeddings embeddings, const 
     setCentralWidget(central);
     resize(1250, 880);
     setBusy(false);
+    qApp->installEventFilter(this);
 }
 
 LibraryWindow::~LibraryWindow() {
+    qApp->removeEventFilter(this);
     worker_.request_stop();
     if (worker_.joinable()) worker_.join();
 }
@@ -235,6 +294,22 @@ void LibraryWindow::closeEvent(QCloseEvent* event) {
     worker_.request_stop();
     report("Операция завершается. Закройте окно после её остановки.");
     event->ignore();
+}
+bool LibraryWindow::eventFilter(QObject* watched, QEvent* event) {
+    if (event->type() == QEvent::MouseButtonRelease) {
+        const auto* widget = qobject_cast<QWidget*>(watched);
+        if (widget && widget->window() == this) {
+            const auto* mouse = static_cast<QMouseEvent*>(event);
+            const bool outsideTable = widget != documents_ && !documents_->isAncestorOf(widget);
+            const bool emptyCell = widget == documents_->viewport() &&
+                !documents_->indexAt(mouse->position().toPoint()).isValid();
+            if (outsideTable || emptyCell) {
+                // A document action reads the current selection in its clicked handler.
+                QMetaObject::invokeMethod(this, [this] { documents_->selectionModel()->clear(); }, Qt::QueuedConnection);
+            }
+        }
+    }
+    return QMainWindow::eventFilter(watched, event);
 }
 void LibraryWindow::setBusy(bool busy) {
     busy_ = busy;
@@ -270,7 +345,7 @@ void LibraryWindow::openPath(QString selected, bool create) {
     documents_->setRowCount(0);
     refreshHistory({});
     policy_->setText(database_);
-    start([](auto, auto&) {}, false, create);
+    start([](auto, auto&, auto&) {}, false, create);
 }
 void LibraryWindow::start(Work work, bool needsIndex, bool create, bool reloadHistory) {
     if (busy_ || database_.isEmpty()) return;
@@ -297,7 +372,8 @@ void LibraryWindow::start(Work work, bool needsIndex, bool create, bool reloadHi
                     auto configured = session.configure(session.embeddings.get());
                     if (auto* error = std::get_if<AppError>(&configured)) { log(errorText(*error)); ready = false; }
                 }
-                if (ready && !stop.stop_requested()) work(stop, session);
+                bool selectNewestAnswer = false;
+                if (ready && !stop.stop_requested()) work(stop, session, selectNewestAnswer);
                 auto snapshot = session.store->snapshot();
                 if (auto* value = std::get_if<LibrarySnapshot>(&snapshot)) {
                     opened = true;
@@ -306,8 +382,8 @@ void LibraryWindow::start(Work work, bool needsIndex, bool create, bool reloadHi
                 if (session.history && reloadHistory) {
                     auto history = session.history->history();
                     if (auto* entries = std::get_if<std::vector<HistoryEntry>>(&history))
-                        QMetaObject::invokeMethod(this, [this, rows = std::move(*entries)]() mutable {
-                            refreshHistory(std::move(rows));
+                        QMetaObject::invokeMethod(this, [this, rows = std::move(*entries), selectNewestAnswer]() mutable {
+                            refreshHistory(std::move(rows), selectNewestAnswer);
                         }, Qt::QueuedConnection);
                     else log(errorText(std::get<AppError>(history)));
                 }
@@ -329,17 +405,21 @@ void LibraryWindow::refresh(LibrarySnapshot snapshot) {
         documents_->setItem(row, 2, new QTableWidgetItem(QString::number(doc.chunks().size())));
         documents_->setItem(row, 3, new QTableWidgetItem("Индексирован"));
         documents_->setItem(row, 4, new QTableWidgetItem(policyText(doc.policy())));
+        for (int column = 0; column < documents_->columnCount(); ++column) {
+            auto* item = documents_->item(row, column);
+            item->setToolTip(item->text());
+        }
         ++row;
     }
 }
 DocumentId LibraryWindow::selectedId() const {
-    const auto* item = documents_->item(documents_->currentRow(), 0);
-    return item ? static_cast<DocumentId>(item->data(Qt::UserRole).toULongLong()) : 0;
+    const auto rows = documents_->selectionModel()->selectedRows();
+    return rows.isEmpty() ? 0 : static_cast<DocumentId>(rows.front().data(Qt::UserRole).toULongLong());
 }
-void LibraryWindow::refreshHistory(std::vector<HistoryEntry> entries) {
+void LibraryWindow::refreshHistory(std::vector<HistoryEntry> entries, bool selectNewest) {
     const int selected = history_->currentRow();
     entries_ = std::move(entries);
-    history_->blockSignals(true);
+    const QSignalBlocker historySignals(history_);
     history_->clear();
     for (const auto& entry : entries_) {
         auto label = QString::fromStdString(entry.question);
@@ -347,8 +427,8 @@ void LibraryWindow::refreshHistory(std::vector<HistoryEntry> entries) {
         if (entry.outdated) label += " [устарело]";
         history_->addItem(label);
     }
-    history_->blockSignals(false);
-    const int row = entries_.empty() ? -1 : (selected < 0 ? history_->count() - 1 : std::min(selected, history_->count() - 1));
+    const int newest = history_->count() - 1;
+    const int row = selectNewest || selected < 0 ? newest : std::min(selected, newest);
     history_->setCurrentRow(row);
     showAnswer(row);
 }
@@ -390,9 +470,9 @@ void LibraryWindow::askQuestion(QString text) {
     QuestionSettings settings{kind, remoteModel_->text().trimmed().toStdString(), pathOf(localModel_)};
     if (kind == GuiProvider::OpenAI && settings.remoteModel.empty()) { report("Укажите модель OpenAI."); return; }
     question_->clear();
-    history_->setCurrentRow(-1);
-    start([this, settings, text](auto stop, auto& session) {
+    start([this, settings, text](auto stop, auto& session, bool& selectNewestAnswer) {
         const auto result = questions_.ask(session, settings, text.toStdString(), stop);
+        selectNewestAnswer = std::holds_alternative<Answer>(result);
         const auto message = std::holds_alternative<AppError>(result)
             ? errorText(std::get<AppError>(result))
             : (std::get<Answer>(result).fromCache() ? QString("Ответ из кэша.") : QString("Вопрос обработан."));
@@ -411,7 +491,7 @@ void LibraryWindow::showSource(bool openFile) {
     source_->setExtraSelections({});
     verifiedCopy_.clear();
     openCopy_->setEnabled(false);
-    start([this, citation, revision, openFile](auto, auto& session) {
+    start([this, citation, revision, openFile](auto, auto& session, auto&) {
         if (!session.sources) return;
         auto result = session.sources->resolveSource(revision, citation);
         if (auto* error = std::get_if<AppError>(&result)) {
@@ -445,11 +525,10 @@ void LibraryWindow::showSource(bool openFile) {
 void LibraryWindow::changePrivacy(bool library, DocumentPolicy policy) {
     const auto id = selectedId();
     if (!library && !id) { report("Выберите документ."); return; }
-    if (policy == DocumentPolicy::AllowRemote && QMessageBox::question(this, "Приватность",
+    if (policy == DocumentPolicy::AllowRemote && !confirm(this, "Приватность",
         library ? "Разрешить отправку контекста библиотеки в OpenAI при отдельном разрешении всех документов?"
-                : "Разрешить отправку фрагментов выбранного документа в OpenAI?",
-        QMessageBox::Yes | QMessageBox::No, QMessageBox::No) != QMessageBox::Yes) return;
-    start([this, library, id, policy](auto, auto& session) {
+                : "Разрешить отправку фрагментов выбранного документа в OpenAI?")) return;
+    start([this, library, id, policy](auto, auto& session, auto&) {
         auto result = library ? session.store->setLibraryPolicy(policy) : session.store->setDocumentPolicy(id, policy);
         const auto message = std::holds_alternative<AppError>(result) ? errorText(std::get<AppError>(result)) : policyText(policy);
         QMetaObject::invokeMethod(this, [this, message] { report(message); }, Qt::QueuedConnection);
@@ -457,7 +536,7 @@ void LibraryWindow::changePrivacy(bool library, DocumentPolicy policy) {
 }
 void LibraryWindow::importFiles(QStringList files, QString folder) {
     if (!opened_ || busy_ || (files.isEmpty() && folder.isEmpty())) return;
-    start([this, files = std::move(files), folder](std::stop_token stop, LibrarySession& session) mutable {
+    start([this, files = std::move(files), folder](std::stop_token stop, LibrarySession& session, bool&) mutable {
         if (!folder.isEmpty()) {
             if (!isLocal_(pathOf(folder))) {
                 QMetaObject::invokeMethod(this, [this] { report("Выберите папку на локальном диске."); }, Qt::QueuedConnection);
@@ -499,7 +578,7 @@ void LibraryWindow::updateDocument() {
 }
 void LibraryWindow::replacePath(DocumentId id, QString file) {
     if (!opened_ || busy_ || !id || file.isEmpty()) return;
-    start([this, id, file](auto stop, auto& session) {
+    start([this, id, file](auto stop, auto& session, auto&) {
         auto result = IndexingService(reader_, *session.store).update(id, pathOf(file), stop);
         const auto* error = std::get_if<AppError>(&result);
         const auto message = error ? errorText(*error) : QStringLiteral("Обновлено. Активный ID: %1").arg(std::get<ImportReport>(result).documentId);
@@ -509,7 +588,7 @@ void LibraryWindow::replacePath(DocumentId id, QString file) {
 void LibraryWindow::removeDocument() {
     const auto id = selectedId();
     if (!id) { report("Выберите документ."); return; }
-    start([this, id](auto stop, auto& session) {
+    start([this, id](auto stop, auto& session, auto&) {
         auto plan = session.store->deletionPlan(id);
         if (auto* error = std::get_if<AppError>(&plan)) {
             QMetaObject::invokeMethod(this, [this, message = errorText(*error)] { report(message); }, Qt::QueuedConnection);
@@ -521,7 +600,7 @@ void LibraryWindow::removeDocument() {
         QMetaObject::invokeMethod(this, [this, preview, unknown, &confirmed] {
             const auto message = unknown ? "Удаление заблокировано. Записи с неизвестным контекстом: " + counts(preview.unknown) + "\nОчистить эти записи отдельно?"
                                          : "Удалить все версии документа и связанные ответы?\n" + counts(preview.linked);
-            confirmed = QMessageBox::question(this, "Подтверждение", message, QMessageBox::Yes | QMessageBox::No, QMessageBox::No) == QMessageBox::Yes;
+            confirmed = confirm(this, "Подтверждение", message);
         }, Qt::BlockingQueuedConnection);
         if (!confirmed || stop.stop_requested()) return;
         QString message;

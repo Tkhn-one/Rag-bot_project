@@ -61,14 +61,15 @@ public:
     bool isBusy() const noexcept { return busy_; }
 protected:
     void closeEvent(QCloseEvent* event) override;
+    bool eventFilter(QObject* watched, QEvent* event) override;
 private:
-    using Work = std::function<void(std::stop_token, LibrarySession&)>;
+    using Work = std::function<void(std::stop_token, LibrarySession&, bool& selectNewestAnswer)>;
     void chooseLibrary(bool create);
     void start(Work work, bool needsIndex = false, bool create = false, bool reloadHistory = true);
     void updateDocument();
     void removeDocument();
     void refresh(LibrarySnapshot snapshot);
-    void refreshHistory(std::vector<HistoryEntry> entries);
+    void refreshHistory(std::vector<HistoryEntry> entries, bool selectNewest = false);
     void showAnswer(int row);
     void showSource(bool openFile = false);
     void changePrivacy(bool library, DocumentPolicy policy);

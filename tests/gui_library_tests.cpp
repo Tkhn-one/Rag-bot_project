@@ -12,7 +12,9 @@
 #include <QTemporaryDir>
 #include <QThread>
 #include <QTimer>
+#include <QToolTip>
 #include <QMessageBox>
+#include <QMouseEvent>
 #include <QTextEdit>
 #include <QComboBox>
 #include <QInputDialog>
@@ -24,18 +26,33 @@ namespace {
 void require(bool condition, const char* message) {
     if (!condition) throw std::runtime_error(message);
 }
-template<class Predicate> void waitUntil(Predicate predicate) {
+template<class Predicate> void waitUntil(Predicate predicate, int timeout = 15000) {
     QElapsedTimer timer;
     timer.start();
-    while (!predicate() && timer.elapsed() < 15000) {
+    while (!predicate() && timer.elapsed() < timeout) {
         QCoreApplication::processEvents();
         QThread::msleep(2);
     }
     require(predicate(), "GUI operation timed out");
 }
+void processEventsFor(int milliseconds) {
+    QElapsedTimer timer;
+    timer.start();
+    while (timer.elapsed() < milliseconds) {
+        QCoreApplication::processEvents();
+        QThread::msleep(2);
+    }
+}
 void write(const QString& path, const QByteArray& data) {
     QFile file(path);
     require(file.open(QIODevice::WriteOnly) && file.write(data) == data.size(), "fixture write failed");
+}
+void click(QWidget* widget, QPoint position, Qt::MouseButton button = Qt::LeftButton) {
+    const QPointF global = widget->mapToGlobal(position);
+    QMouseEvent press(QEvent::MouseButtonPress, position, global, button, button, Qt::NoModifier);
+    QCoreApplication::sendEvent(widget, &press);
+    QMouseEvent release(QEvent::MouseButtonRelease, position, global, button, Qt::NoButton, Qt::NoModifier);
+    QCoreApplication::sendEvent(widget, &release);
 }
 class ControlledCitationSource final : public rag::ICitationSource {
 public:
@@ -146,6 +163,44 @@ int main(int argc, char** argv) {
                 std::cerr << results->item(i)->text().toStdString() << '\n';
         }
         require(table->rowCount() == 3, "mixed folder imports three valid documents");
+        for (int row = 0; row < table->rowCount(); ++row) {
+            for (int column = 0; column < table->columnCount(); ++column) {
+                const auto* cell = table->item(row, column);
+                require(!cell->text().isEmpty() && cell->toolTip() == cell->text(), "full document cell tooltip");
+            }
+        }
+        auto* viewport = table->viewport();
+        const auto firstCell = table->visualItemRect(table->item(0, 1)).center();
+        const auto privacyCell = table->visualItemRect(table->item(0, 4)).center();
+        QMouseEvent hover(QEvent::MouseMove, privacyCell, viewport->mapToGlobal(privacyCell),
+                          Qt::NoButton, Qt::NoButton, Qt::NoModifier);
+        QCoreApplication::sendEvent(viewport, &hover);
+        processEventsFor(800);
+        require(!QToolTip::isVisible(), "document tooltip does not appear before its delay");
+        waitUntil([] { return QToolTip::isVisible(); }, 700);
+        require(QToolTip::text() == table->item(0, 4)->text(), "delayed tooltip shows the full privacy value");
+        QEvent leave(QEvent::Leave);
+        QCoreApplication::sendEvent(viewport, &leave);
+        processEventsFor(200);
+        require(QToolTip::isVisible(), "tooltip stays briefly after the cursor leaves");
+        waitUntil([] { return !QToolTip::isVisible(); }, 400);
+        click(viewport, firstCell);
+        require(table->selectionModel()->hasSelection(), "click selects the document");
+        click(results->viewport(), results->viewport()->rect().center(), Qt::RightButton);
+        waitUntil([&] { return !table->currentIndex().isValid() && !table->selectionModel()->hasSelection(); });
+        click(viewport, firstCell);
+        const auto blank = viewport->rect().bottomLeft() + QPoint(8, -2);
+        require(!table->indexAt(blank).isValid(), "document table has a blank area");
+        click(viewport, blank);
+        waitUntil([&] { return !table->currentIndex().isValid() && !table->selectionModel()->hasSelection(); });
+        QPushButton* ask = nullptr;
+        for (auto* button : window.findChildren<QPushButton*>()) {
+            if (button->text() == "Задать вопрос") ask = button;
+        }
+        require(ask, "ask button available");
+        click(viewport, firstCell);
+        click(ask, ask->rect().center());
+        waitUntil([&] { return !table->currentIndex().isValid() && !table->selectionModel()->hasSelection(); });
         bool failedPdf = false;
         for (int i = 0; i < results->count(); ++i) {
             const auto text = results->item(i)->text();
@@ -175,7 +230,8 @@ int main(int argc, char** argv) {
         require(history->count() == 1 && citations->count() > 0, "one completed question and citations");
         window.askQuestion("Budget");
         waitUntil([&] { return !window.isBusy(); });
-        require(history->count() == 2 && answer->toPlainText().contains("Ответ из кэша"), "cache shown");
+        require(history->count() == 2 && history->currentRow() == 1 &&
+                answer->toPlainText().contains("Ответ из кэша"), "new cached answer selected");
         require(generatorCalls == 1, "repeat must not call generator");
         citations->setCurrentRow(0);
         citations->itemClicked(citations->item(0));
@@ -202,14 +258,16 @@ int main(int argc, char** argv) {
         provider->setCurrentIndex(1);
         window.askQuestion("Budget");
         waitUntil([&] { return !window.isBusy(); });
-        require(history->count() == 2 && generatorCalls == 1, "closed document forbids remote generation");
+        require(history->count() == 2 && history->currentRow() == 1 && generatorCalls == 1,
+                "remote refusal keeps the current entry");
         provider->setCurrentIndex(0);
         window.askQuestion("Budget cancel");
         waitUntil([&] { return generationEntered.load(); });
         require(!provider->isEnabled(), "mode cannot change while asking");
         cancel->click();
         waitUntil([&] { return !window.isBusy(); });
-        require(history->count() == 2 && generatorCalls == 2, "cancelled generation is not in history");
+        require(history->count() == 2 && history->currentRow() == 1 && generatorCalls == 2,
+                "cancelled generation keeps the current entry");
         QPushButton* saveKey = nullptr;
         QPushButton* removeKey = nullptr;
         for (auto* button : window.findChildren<QPushButton*>()) {
@@ -219,14 +277,20 @@ int main(int argc, char** argv) {
         require(saveKey && removeKey, "key controls");
         QTimer keyDialog;
         keyDialog.setInterval(10);
-        QObject::connect(&keyDialog, &QTimer::timeout, &window, [] {
+        bool russianConfirmation = false;
+        QObject::connect(&keyDialog, &QTimer::timeout, &window, [&] {
             for (auto* widget : QApplication::topLevelWidgets()) {
                 if (auto* box = qobject_cast<QInputDialog*>(widget); box && box->isVisible()) {
                     box->setTextValue("fixture-key");
                     box->accept();
                 }
-                if (auto* box = qobject_cast<QMessageBox*>(widget); box && box->isVisible())
+                if (auto* box = qobject_cast<QMessageBox*>(widget); box && box->isVisible()) {
+                    russianConfirmation = box->button(QMessageBox::Yes)->text() == "Да" &&
+                        box->button(QMessageBox::No)->text() == "Нет" &&
+                        box->defaultButton() == box->button(QMessageBox::No) &&
+                        box->escapeButton() == box->button(QMessageBox::No);
                     box->button(QMessageBox::Yes)->click();
+                }
             }
         });
         keyDialog.start();
@@ -234,6 +298,15 @@ int main(int argc, char** argv) {
         removeKey->click();
         keyDialog.stop();
         require(keyWrites == 1 && keyRemovals == 1 && generatorCalls == 2, "key settings perform no generation");
+        require(russianConfirmation, "confirmation has Russian buttons with No as default and escape");
+        history->setCurrentRow(0);
+        window.askQuestion("Orion");
+        history->setCurrentRow(0);
+        waitUntil([&] { return !window.isBusy(); });
+        require(history->count() == 3 && history->currentRow() == 2 &&
+                answer->toPlainText().startsWith("Orion\n") && citations->count() > 0 &&
+                citations->item(0)->text().startsWith("protocol.pdf"),
+                "new question replaces an older entry in the answer and citation panels");
         const auto changed = root.filePath("revision.txt");
         write(changed, "New version 40 days");
         const auto oldId = table->item(0, 0)->data(Qt::UserRole).toULongLong();
@@ -261,7 +334,7 @@ int main(int argc, char** argv) {
             }
         });
         confirm.start();
-        remove->click();
+        click(remove, remove->rect().center());
         waitUntil([&] { return !window.isBusy(); });
         confirm.stop();
         require(table->rowCount() == 2, "confirmed deletion removes the document");
