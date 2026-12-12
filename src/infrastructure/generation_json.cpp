@@ -1,12 +1,21 @@
 #include "generation_json.hpp"
 
+#include <algorithm>
+
 namespace rag {
 using Json = nlohmann::json;
 
-std::string generationInput(const GenerationRequest& request, std::size_t count) {
+std::string generationInput(const GenerationRequest& request, std::size_t count,
+                            std::span<const IndexedDocument> documents) {
     auto fragments = Json::array();
     for (std::size_t i = 0; i < count; ++i) {
-        fragments.push_back({{"chunk_id", contextChunkId(i)}, {"text", request.evidence[i].text()}});
+        const auto& chunk = request.evidence[i];
+        Json fragment = {{"chunk_id", contextChunkId(i)}, {"text", chunk.text()}};
+        const auto source = std::ranges::find(documents, chunk.documentId(), &IndexedDocument::id);
+        if (source != documents.end()) {
+            fragment["source"] = source->source();
+        }
+        fragments.push_back(std::move(fragment));
     }
     const Json input = {{"question", request.question.text()}, {"fragments", std::move(fragments)}};
     return input.dump();
