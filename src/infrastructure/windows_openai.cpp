@@ -24,8 +24,9 @@ Result<std::string> asKey(std::wstring& password) {
     return std::move(*key);
 }
 
-Result<std::string> developmentKey() {
-    constexpr auto name = L"OPENAI_API_KEY";
+Result<std::string> developmentKey(RemoteService service) {
+    const auto name = service == RemoteService::GroqCloud ? L"GROQ_API_KEY" :
+                      service == RemoteService::Xai ? L"XAI_API_KEY" : L"OPENAI_API_KEY";
     const auto size = GetEnvironmentVariableW(name, nullptr, 0);
     if (size == 0) return AppError::ApiKeyMissing;
     if (size > 4096) return AppError::ApiKeyUnavailable;
@@ -36,9 +37,9 @@ Result<std::string> developmentKey() {
     return asKey(password);
 }
 
-Result<std::string> credentialManagerKey() {
+Result<std::string> credentialManagerKey(RemoteService service) {
     PCREDENTIALW raw = nullptr;
-    if (!CredReadW(L"Rag-bot/OpenAI", CRED_TYPE_GENERIC, 0, &raw)) {
+    if (!CredReadW(WindowsApiSecrets::target(service), CRED_TYPE_GENERIC, 0, &raw)) {
         return GetLastError() == ERROR_NOT_FOUND ? AppError::ApiKeyMissing : AppError::ApiKeyUnavailable;
     }
     const std::unique_ptr<CREDENTIALW, decltype(&CredFree)> credential(raw, CredFree);
@@ -85,18 +86,18 @@ bool configureRequest(HINTERNET request) {
 
 }  // namespace
 
-Result<std::string> WindowsOpenAiSecrets::openAiKey() const {
-    return source_ == ApiKeySource::DevelopmentEnvironment ? developmentKey() : credentialManagerKey();
+Result<std::string> WindowsApiSecrets::apiKey(RemoteService service) const {
+    return source_ == ApiKeySource::DevelopmentEnvironment ? developmentKey(service) : credentialManagerKey(service);
 }
 
-Result<bool> WindowsOpenAiSecrets::saveKey(std::wstring_view key, std::wstring_view scope) {
+Result<bool> WindowsApiSecrets::saveKey(RemoteService service, std::wstring_view key, std::wstring_view scope) {
     if (key.empty() || key.size() > CRED_MAX_CREDENTIAL_BLOB_SIZE / sizeof(wchar_t) ||
         key.find_first_not_of(L"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~+/=") != key.npos)
         return AppError::ApiKeyUnavailable;
     std::wstring name(scope);
     CREDENTIALW credential{};
     credential.Type = CRED_TYPE_GENERIC;
-    credential.TargetName = const_cast<wchar_t*>(L"Rag-bot/OpenAI");
+    credential.TargetName = const_cast<wchar_t*>(target(service));
     credential.CredentialBlobSize = static_cast<DWORD>(key.size() * sizeof(wchar_t));
     credential.CredentialBlob = reinterpret_cast<BYTE*>(const_cast<wchar_t*>(key.data()));
     credential.Persist = CRED_PERSIST_LOCAL_MACHINE;
@@ -105,14 +106,14 @@ Result<bool> WindowsOpenAiSecrets::saveKey(std::wstring_view key, std::wstring_v
     return true;
 }
 
-Result<bool> WindowsOpenAiSecrets::removeKey() {
-    if (CredDeleteW(L"Rag-bot/OpenAI", CRED_TYPE_GENERIC, 0) || GetLastError() == ERROR_NOT_FOUND) return true;
+Result<bool> WindowsApiSecrets::removeKey(RemoteService service) {
+    if (CredDeleteW(WindowsApiSecrets::target(service), CRED_TYPE_GENERIC, 0) || GetLastError() == ERROR_NOT_FOUND) return true;
     return AppError::ApiKeyUnavailable;
 }
 
-Result<std::string> WindowsOpenAiSecrets::credentialScope() {
+Result<std::string> WindowsApiSecrets::credentialScope(RemoteService service) {
     PCREDENTIALW raw = nullptr;
-    if (!CredReadW(L"Rag-bot/OpenAI", CRED_TYPE_GENERIC, 0, &raw))
+    if (!CredReadW(WindowsApiSecrets::target(service), CRED_TYPE_GENERIC, 0, &raw))
         return GetLastError() == ERROR_NOT_FOUND ? AppError::ApiKeyMissing : AppError::ApiKeyUnavailable;
     const std::unique_ptr<CREDENTIALW, decltype(&CredFree)> credential(raw, CredFree);
     if (credential->CredentialBlob) SecureZeroMemory(credential->CredentialBlob, credential->CredentialBlobSize);
@@ -125,7 +126,15 @@ Result<std::string> WindowsOpenAiSecrets::credentialScope() {
 
 Result<HttpResponse> WinHttpTransport::post(const HttpRequest& request) {
     if (request.stop.stop_requested()) return AppError::Cancelled;
-    if (request.url != RemoteApiProvider::endpoint || !std::in_range<DWORD>(request.jsonBody.size())) {
+    if (!std::in_range<DWORD>(request.jsonBody.size())) return AppError::RemoteHttpError;
+    const wchar_t* host = nullptr;
+    const wchar_t* path = L"/v1/responses";
+    if (request.url == RemoteApiProvider::endpoint) host = L"api.openai.com";
+    else if (request.url == RemoteApiProvider::xaiEndpoint) host = L"api.x.ai";
+    else if (request.url == RemoteApiProvider::groqEndpoint) {
+        host = L"api.groq.com";
+        path = L"/openai/v1/responses";
+    } else {
         return AppError::RemoteHttpError;
     }
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(120);
@@ -133,10 +142,10 @@ Result<HttpResponse> WinHttpTransport::post(const HttpRequest& request) {
                                             WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0),
                                  WinHttpCloseHandle);
     if (!session || !configureConnection(session.get())) return networkError();
-    const InternetHandle connection(WinHttpConnect(session.get(), L"api.openai.com", INTERNET_DEFAULT_HTTPS_PORT, 0),
+    const InternetHandle connection(WinHttpConnect(session.get(), host, INTERNET_DEFAULT_HTTPS_PORT, 0),
                                     WinHttpCloseHandle);
     if (!connection) return networkError();
-    const InternetHandle call(WinHttpOpenRequest(connection.get(), L"POST", L"/v1/responses", nullptr,
+    const InternetHandle call(WinHttpOpenRequest(connection.get(), L"POST", path, nullptr,
                                                 WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE),
                               WinHttpCloseHandle);
     if (!call || !configureRequest(call.get())) return networkError();

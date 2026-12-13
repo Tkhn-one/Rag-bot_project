@@ -11,6 +11,11 @@
 #include <QUuid>
 
 
+static rag::RemoteService remoteService(rag::GuiProvider kind) {
+    if (kind == rag::GuiProvider::GroqCloud) return rag::RemoteService::GroqCloud;
+    return kind == rag::GuiProvider::Grok ? rag::RemoteService::Xai : rag::RemoteService::OpenAI;
+}
+
 int main(int argc, char** argv) {
     QApplication app(argc, argv);
     const rag::DocumentReader reader;
@@ -33,10 +38,12 @@ int main(int argc, char** argv) {
             rag::RagService service(*session.store, *session.retriever, cached, session.history);
             return service.ask(std::move(question), stop);
         };
-        if (settings.provider == rag::GuiProvider::OpenAI) {
-            rag::WindowsOpenAiSecrets secrets(rag::ApiKeySource::CredentialManager);
+        if (rag::isRemote(settings.provider)) {
+            const auto service = remoteService(settings.provider);
+            rag::WindowsApiSecrets secrets(rag::ApiKeySource::CredentialManager);
             rag::WinHttpTransport http;
-            rag::RemoteApiProvider provider(http, secrets, settings.remoteModel, rag::WindowsOpenAiSecrets::credentialScope);
+            rag::RemoteApiProvider provider(http, secrets, settings.remoteModel,
+                [service] { return rag::WindowsApiSecrets::credentialScope(service); }, service);
             return ask(provider);
         }
         if (settings.provider == rag::GuiProvider::Local) {
@@ -47,10 +54,10 @@ int main(int argc, char** argv) {
         rag::MockProvider provider;
         return ask(provider);
     };
-    questions.saveKey = [](std::wstring_view key) {
-        return rag::WindowsOpenAiSecrets::saveKey(key, (QString("RagBot-") + QUuid::createUuid().toString(QUuid::WithoutBraces)).toStdWString());
+    questions.saveKey = [](rag::GuiProvider kind, std::wstring_view key) {
+        return rag::WindowsApiSecrets::saveKey(remoteService(kind), key, (QString("RagBot-") + QUuid::createUuid().toString(QUuid::WithoutBraces)).toStdWString());
     };
-    questions.removeKey = rag::WindowsOpenAiSecrets::removeKey;
+    questions.removeKey = [](rag::GuiProvider kind) { return rag::WindowsApiSecrets::removeKey(remoteService(kind)); };
     const QDir applicationDir(QCoreApplication::applicationDirPath());
     const auto bundledModel = [&](const QString& fileName) {
         const auto path = applicationDir.filePath("models/" + fileName);

@@ -44,6 +44,8 @@ public:
     int calls = 0;
     std::string url;
     std::string body;
+    bool sawGroqKey = false;
+    bool sawXaiKey = false;
     bool sawFixtureKey = false;
     Result<HttpResponse> reply = AppError::RemoteNetworkError;
     std::function<void()> duringPost;
@@ -52,6 +54,8 @@ public:
         ++calls;
         url = request.url;
         body = request.jsonBody;
+        sawGroqKey = request.bearerToken == "groq-fixture";
+        sawXaiKey = request.bearerToken == "xai-fixture";
         sawFixtureKey = request.bearerToken == "fixture-secret";
         if (duringPost) duringPost();
         return reply;
@@ -64,9 +68,11 @@ public:
     Result<std::string> key = std::string("fixture-secret");
     std::function<void()> beforeRead;
 
-    Result<std::string> openAiKey() const override {
+    Result<std::string> apiKey(RemoteService service) const override {
         ++reads;
         if (beforeRead) beforeRead();
+        if (service == RemoteService::GroqCloud) return std::string("groq-fixture");
+        if (service == RemoteService::Xai) return std::string("xai-fixture");
         return key;
     }
 };
@@ -180,6 +186,67 @@ void verifyAnswer(const Answer& answer, bool fromCache) {
                 second.citation.docx() == DocxPosition{"word/document.xml", TableCell{1, 2, 3}} &&
                 second.citation.characters() == CharacterRange{1, 42},
             "the repeated DOCX quote must use the full indexed fragment range");
+}
+
+void externalProfile(RemoteService selected) {
+    const bool groq = selected == RemoteService::GroqCloud;
+    const auto modelId = groq ? "openai/gpt-oss-120b" : "grok-4.7";
+    const auto store = value(SqliteKnowledgeStore::openInMemory(), "open DB");
+    addDocuments(*store);
+    Scenario test{*store};
+    require(std::wstring_view(WindowsApiSecrets::target(RemoteService::GroqCloud)) == L"Rag-bot/GroqCloud" &&
+            std::wstring_view(WindowsApiSecrets::target(RemoteService::Xai)) == L"Rag-bot/xAI" &&
+            std::wstring_view(WindowsApiSecrets::target(RemoteService::OpenAI)) == L"Rag-bot/OpenAI", "credential targets");
+    auto ask = [&](std::string model, std::string scope) {
+        RemoteApiProvider provider(test.transport, test.secrets, model, [&]() -> Result<std::string> {
+            ++test.scopeReads;
+            return scope;
+        }, selected);
+        ValidatingLlmProvider verified(provider);
+        CachingLlmProvider cached(verified, test.cache);
+        RagService service(*store, test.retriever, cached, store.get());
+        return service.ask(question);
+    };
+    const std::string model(RemoteApiProvider::defaultModel); // Same ID isolates the endpoint in the cache test.
+    requireError(ask(model, "fixture"), AppError::RemoteProcessingDenied, "closed library");
+    value(store->setLibraryPolicy(DocumentPolicy::AllowRemote), "grant library");
+    requireError(ask(model, "fixture"), AppError::RemoteProcessingDenied, "closed documents");
+    require(!test.scopeReads && !test.secrets.reads && !test.transport.calls && !test.cache.reads, "LocalOnly");
+    allowRemote(*store);
+    test.transport.reply = generated("answered", validClaims());
+    verifyAnswer(value(test.rag.ask(question), "OpenAI"), false);
+    require(test.transport.sawFixtureKey, "OpenAI key");
+    verifyAnswer(value(ask(model, "fixture"), "external provider"), false);
+    if (groq)
+        require(test.transport.sawGroqKey && test.transport.url == "https://api.groq.com/openai/v1/responses",
+                "GroqCloud key and URL");
+    else
+        require(test.transport.sawXaiKey && test.transport.url == "https://api.x.ai/v1/responses", "xAI key and URL");
+    verifyAnswer(value(ask(model, "fixture"), "repeat"), true);
+    verifyAnswer(value(ask(modelId, "fixture"), "model"), false);
+    verifyAnswer(value(ask(modelId, "rotated"), "profile"), false);
+    const auto body = Json::parse(test.transport.body);
+    const auto& format = body.at("text").at("format");
+    require(test.transport.calls == 4 && test.secrets.reads == 4 && body.at("model") == modelId &&
+            format.at("type") == "json_schema" && format.at("strict") == true, "structured request");
+    if (groq) {
+        require(!body.contains("store") && body.at("instructions").is_string() && body.at("input").is_string(),
+                "GroqCloud request");
+        test.transport.reply = HttpResponse{429, R"({"error":{"type":"rate_limit_exceeded"}})"};
+        requireError(ask(model, "retry"), AppError::RemoteRateLimited, "GroqCloud quota");
+    } else {
+        require(body.at("input").at(0).at("role") == "system" && body.at("input").at(1).at("role") == "user" &&
+                body.at("store") == false, "xAI request");
+    }
+    test.transport.reply = HttpResponse{403, R"({"code":"permission-denied","error":"denied"})"};
+    requireError(ask(model, "retry"), AppError::RemoteForbidden, "access denied");
+    test.transport.reply = HttpResponse{200, R"({"error":{"message":"failed"}})"};
+    requireError(ask(model, "retry"), AppError::RemoteHttpError, "response error");
+    auto claims = validClaims();
+    claims[0]["quote"] = "invented";
+    test.transport.reply = generated("answered", claims);
+    requireError(ask(model, "retry"), AppError::InvalidCitation, "invalid quote");
+    require(test.cache.writes == 4, "failed answers must not be cached");
 }
 
 void requestAndPrivacy() {
@@ -426,6 +493,8 @@ int wmain(int argc, wchar_t* argv[]) {
     try {
         const std::wstring_view mode(argv[1]);
         if (mode == L"request") requestAndPrivacy();
+        else if (mode == L"grok") externalProfile(RemoteService::Xai);
+        else if (mode == L"groq") externalProfile(RemoteService::GroqCloud);
         else if (mode == L"errors") rejectedResponses();
         else if (mode == L"budget") evidenceBudget();
         else if (argc == 3 && (mode == L"seed" || mode == L"hit")) persistentCache(argv[2], mode == L"seed");

@@ -46,7 +46,7 @@ int usage() {
         "               rag_cli --db <база> [--embedding-model <GGUF>] [<файл> ...] \"<вопрос>\"\n"
         "               rag_cli --db <база> [--embedding-model <GGUF>] --local-model <GGUF> [<файл> ...] "
         "\"<вопрос>\"\n"
-        "               rag_cli --db <база> [--embedding-model <GGUF>] --openai\n"
+        "               rag_cli --db <база> [--embedding-model <GGUF>] (--openai | --grok --allow-xai | --groq --allow-groq)\n"
         "                       [--model <ID>] [--dev-env-key] [--credential-scope <метка>] \"<вопрос>\"\n"
         "               rag_cli --documents <база>\n"
         "               rag_cli --policy <база> library|document <ID для document> allow-remote|local-only\n"
@@ -70,13 +70,16 @@ std::optional<rag::DocumentId> parseDocumentId(std::wstring_view value) {
     return id;
 }
 
-std::optional<std::string> parseProfileLabel(std::wstring_view value) {
+std::optional<std::string> parseProfileLabel(std::wstring_view value, bool qualifiedModel) {
     constexpr std::wstring_view allowed =
         L"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-.:";
-    if (value.empty() || value.size() > 128 || value.starts_with(L"--") ||
-        value.find_first_not_of(allowed) != std::wstring_view::npos) {
+    const auto validPart = [allowed](std::wstring_view part) {
+        return !part.empty() && !part.starts_with(L"--") && part.find_first_not_of(allowed) == part.npos;
+    };
+    if (value.size() > 128) return std::nullopt;
+    const auto slash = qualifiedModel ? value.find(L'/') : value.npos;
+    if (!validPart(value.substr(0, slash)) || (slash != value.npos && !validPart(value.substr(slash + 1))))
         return std::nullopt;
-    }
     return rag::encodeUtf8(value);
 }
 
@@ -224,8 +227,10 @@ int wmain(int argc, wchar_t* argv[]) {
         firstFile += 2;
     }
 
-    const bool openAi = command == L"--db" && argc > firstFile &&
-                        std::wstring_view(argv[firstFile]) == L"--openai";
+    const auto optionName = command == L"--db" && argc > firstFile ? std::wstring_view(argv[firstFile]) : std::wstring_view{};
+    const bool grok = optionName == L"--grok";
+    const bool groq = optionName == L"--groq";
+    const bool external = groq || grok || optionName == L"--openai";
     const wchar_t* generationModel = nullptr;
     if (command == L"--db" && argc > firstFile && std::wstring_view(argv[firstFile]) == L"--local-model") {
         if (firstFile + 2 >= argc || std::wstring_view(argv[firstFile + 1]).starts_with(L"--")) return usage();
@@ -238,26 +243,37 @@ int wmain(int argc, wchar_t* argv[]) {
     auto keySource = rag::ApiKeySource::CredentialManager;
     std::optional<std::string> modelId;
     std::optional<std::string> credentialScope;
-    if (openAi) {
+    if (external) {
         ++firstFile;
+        bool consent = false;
         while (firstFile < argc - 1) {
             const std::wstring_view flag(argv[firstFile++]);
-            if (flag == L"--dev-env-key" && keySource == rag::ApiKeySource::CredentialManager) {
+            if (!consent && ((grok && flag == L"--allow-xai") || (groq && flag == L"--allow-groq"))) {
+                consent = true;
+            } else if (flag == L"--dev-env-key" && keySource == rag::ApiKeySource::CredentialManager) {
                 keySource = rag::ApiKeySource::DevelopmentEnvironment;
             } else if ((flag == L"--model" || flag == L"--credential-scope") && firstFile < argc - 1) {
                 auto& option = flag == L"--model" ? modelId : credentialScope;
                 if (option) return usage();
-                option = parseProfileLabel(argv[firstFile++]);
+                option = parseProfileLabel(argv[firstFile++], groq && flag == L"--model");
                 if (!option) return usage();
             } else {
                 return usage();
             }
         }
+        if (groq && !consent) {
+            print(STD_ERROR_HANDLE, std::cerr, "Для отправки вопроса и фрагментов в GroqCloud укажите --allow-groq.\n");
+            return 2;
+        }
+        if (grok && !consent) {
+            print(STD_ERROR_HANDLE, std::cerr, "Для отправки вопроса и фрагментов в xAI укажите --allow-xai.\n");
+            return 2;
+        }
     }
     if ((reindex && argc != firstFile) ||
         (!historyCommand && !policyCommand && !reindex &&
          (argc <= firstFile || (!useDatabase && argc <= firstFile + 1) ||
-          (openAi && std::wstring_view(argv[argc - 1]).starts_with(L"--"))))) {
+          (external && std::wstring_view(argv[argc - 1]).starts_with(L"--"))))) {
         return usage();
     }
 
@@ -279,7 +295,7 @@ int wmain(int argc, wchar_t* argv[]) {
         }
         if (rejectedDocument && files.empty()) return 1;
     }
-    auto opened = useDatabase ? rag::SqliteKnowledgeStore::open(argv[2], command == L"--db" && !openAi)
+    auto opened = useDatabase ? rag::SqliteKnowledgeStore::open(argv[2], command == L"--db" && !external)
                               : rag::SqliteKnowledgeStore::openInMemory();
     if (const auto* error = std::get_if<rag::AppError>(&opened)) {
         print(STD_ERROR_HANDLE, std::cerr, std::string(rag::describeError(*error)) + '\n');
@@ -326,7 +342,8 @@ int wmain(int argc, wchar_t* argv[]) {
         rag::ValidatingLlmProvider validated(provider);
         rag::CachingLlmProvider cached(validated, *store);
         rag::RagService service(*store, *store, cached, store.get());
-        const auto status = rag::runCli(index, service, files, *question, provider.profile(), output, errors);
+        const auto status = rag::runCli(index, service, files, *question, provider.profile(), output, errors,
+                                        groq ? "GroqCloud" : grok ? "xAI" : "OpenAI");
         print(STD_OUTPUT_HANDLE, std::cout, output.str());
         print(STD_ERROR_HANDLE, std::cerr, errors.str());
         return status == 0 && rejectedDocument ? 1 : status;
@@ -340,13 +357,21 @@ int wmain(int argc, wchar_t* argv[]) {
         }
         return runQuestion(*std::get<std::unique_ptr<rag::ILlmProvider>>(loaded));
     }
-    if (openAi) {
+    if (external) {
         rag::WinHttpTransport transport;
-        const rag::WindowsOpenAiSecrets secrets(keySource);
-        const std::string scopePrefix = keySource == rag::ApiKeySource::CredentialManager ? "windows:" : "env:";
-        rag::RemoteApiProvider remote(transport, secrets,
-                                      modelId.value_or(std::string(rag::RemoteApiProvider::defaultModel)),
-                                      scopePrefix + credentialScope.value_or("default"));
+        const rag::WindowsApiSecrets secrets(keySource);
+        const auto service = groq ? rag::RemoteService::GroqCloud :
+                             grok ? rag::RemoteService::Xai : rag::RemoteService::OpenAI;
+        const auto model = modelId.value_or(groq ? "openai/gpt-oss-120b" :
+                                            grok ? "grok-4.7" : std::string(rag::RemoteApiProvider::defaultModel));
+        rag::RemoteApiProvider remote(transport, secrets, model, [=]() -> rag::Result<std::string> {
+            if (keySource == rag::ApiKeySource::DevelopmentEnvironment)
+                return "env:" + credentialScope.value_or("default");
+            auto scope = rag::WindowsApiSecrets::credentialScope(service);
+            if (credentialScope && std::holds_alternative<std::string>(scope))
+                std::get<std::string>(scope) += ":" + *credentialScope;
+            return scope;
+        }, service);
         return runQuestion(remote);
     }
     rag::MockProvider mock;

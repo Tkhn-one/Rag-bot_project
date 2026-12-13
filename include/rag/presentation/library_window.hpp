@@ -30,7 +30,11 @@ struct LibrarySession {
 using OpenLibrary = std::function<Result<LibrarySession>(const std::filesystem::path&, bool)>;
 using OpenEmbeddings = std::function<Result<std::unique_ptr<IEmbeddingProvider>>(const std::filesystem::path&)>;
 using IsLocalPath = std::function<bool(const std::filesystem::path&)>;
-enum class GuiProvider { Mock, OpenAI, Local };
+enum class GuiProvider { Mock, OpenAI, Local, Grok, GroqCloud };
+
+constexpr bool isRemote(GuiProvider kind) {
+    return kind == GuiProvider::OpenAI || kind == GuiProvider::Grok || kind == GuiProvider::GroqCloud;
+}
 struct QuestionSettings {
     GuiProvider provider;
     std::string remoteModel;
@@ -40,8 +44,8 @@ using AskQuestion = std::function<Result<Answer>(LibrarySession&, const Question
                                                  std::string, std::stop_token)>;
 struct GuiQuestionServices {
     AskQuestion ask;
-    std::function<Result<bool>(std::wstring_view)> saveKey;
-    std::function<Result<bool>()> removeKey;
+    std::function<Result<bool>(GuiProvider, std::wstring_view)> saveKey;
+    std::function<Result<bool>(GuiProvider)> removeKey;
     bool localAvailable = false;
 };
 struct GuiModelPaths {
@@ -96,6 +100,8 @@ private:
     QTextEdit* source_;
     QLineEdit* question_;
     QLineEdit* remoteModel_;
+    QLineEdit* grokModel_;
+    QLineEdit* groqModel_;
     QComboBox* provider_;
     QPushButton* openCopy_;
     std::filesystem::path verifiedCopy_;

@@ -41,21 +41,31 @@ const auto schema = Json::parse(R"json(
 }
 )json");
 
-std::string requestBody(const GenerationRequest& request, std::string_view modelId, std::size_t count) {
-    const Json body = {
-        {"model", modelId},
-        {"instructions", instructions},
-        {"input", generationInput(request, count)},
-        {"store", false},
+std::string requestBody(const GenerationRequest& request, const ModelProfile& profile, RemoteService service,
+                        std::size_t count) {
+    Json body = {
+        {"model", profile.modelId},
         {"max_output_tokens", outputBudgetTokens},
         {"text", {{"format", {{"type", "json_schema"}, {"name", "rag_answer"},
                               {"strict", true}, {"schema", schema}}}}}
     };
+    // Groq Responses does not accept the store parameter.
+    if (service != RemoteService::GroqCloud) body["store"] = false;
+    const auto input = generationInput(request, count);
+    if (service == RemoteService::Xai) {
+        body["input"] = Json::array({Json{{"role", "system"}, {"content", instructions}},
+                                     Json{{"role", "user"}, {"content", input}}});
+    } else {
+        body["instructions"] = instructions;
+        body["input"] = input;
+    }
     return body.dump();
 }
 
 Result<GenerationResult> parseResponse(const std::string& body) {
     const auto response = Json::parse(body, nullptr, false);
+    if (const auto* error = field(response, "error"); error && !error->is_null())
+        return AppError::RemoteHttpError;
     if (isString(response, "status", "incomplete")) {
         return AppError::RemoteIncomplete;
     }
@@ -99,17 +109,17 @@ bool validBearer(std::string_view key) {
 }  // namespace
 
 RemoteApiProvider::RemoteApiProvider(IHttpTransport& transport, const ISecretStore& secrets,
-                                     std::string modelId, std::string credentialScope)
-    : transport_(transport), secrets_(secrets),
+                                     std::string modelId, std::string credentialScope, RemoteService service)
+    : transport_(transport), secrets_(secrets), service_(service),
       profile_{ProcessingType::Remote, std::move(modelId),
                "input_bytes=" + std::to_string(inputBudgetBytes) +
                ";output_tokens=" + std::to_string(outputBudgetTokens) +
                ";max_fragments=" + std::to_string(maxFragments),
-               "responses-cited-claims-v1", std::string(endpoint), std::move(credentialScope)} {}
+               "responses-cited-claims-v1", std::string(endpointFor(service)), std::move(credentialScope)} {}
 
 RemoteApiProvider::RemoteApiProvider(IHttpTransport& transport, const ISecretStore& secrets,
-                                     std::string modelId, ResolveScope resolveScope)
-    : RemoteApiProvider(transport, secrets, std::move(modelId), std::string{}) {
+                                     std::string modelId, ResolveScope resolveScope, RemoteService service)
+    : RemoteApiProvider(transport, secrets, std::move(modelId), std::string{}, service) {
     resolveScope_ = std::move(resolveScope);
 }
 
@@ -126,7 +136,7 @@ Result<std::size_t> RemoteApiProvider::evidenceCount(const GenerationRequest& re
     try {
         // The serialized UTF-8 body includes instructions, question, context and format overhead.
         auto count = std::min(maxFragments, request.evidence.size());
-        while (requestBody(request, profile_.modelId, count).size() > inputBudgetBytes) {
+        while (requestBody(request, profile_, service_, count).size() > inputBudgetBytes) {
             if (count == 0) return AppError::RemoteContextTooLarge;
             --count;
         }
@@ -141,17 +151,17 @@ Result<GenerationResult> RemoteApiProvider::generate(const GenerationRequest& re
     if (request.stop.stop_requested()) return AppError::Cancelled;
     if (request.evidence.empty()) return GenerationResult{};
     try {
-        const auto body = requestBody(request, profile_.modelId, request.evidence.size());
+        const auto body = requestBody(request, profile_, service_, request.evidence.size());
         if (request.evidence.size() > maxFragments || body.size() > inputBudgetBytes) {
             return AppError::RemoteContextTooLarge;
         }
-        const auto key = secrets_.openAiKey();
+        const auto key = secrets_.apiKey(service_);
         if (const auto* error = std::get_if<AppError>(&key)) return *error;
         const auto& token = std::get<std::string>(key);
         if (!validBearer(token)) return AppError::ApiKeyUnavailable;
 
         if (request.stop.stop_requested()) return AppError::Cancelled;
-        auto result = transport_.post({endpoint, token, body, request.stop});
+        auto result = transport_.post({profile_.endpoint, token, body, request.stop});
         if (request.stop.stop_requested()) return AppError::Cancelled;
         if (const auto* error = std::get_if<AppError>(&result)) return *error;
         const auto& response = std::get<HttpResponse>(result);

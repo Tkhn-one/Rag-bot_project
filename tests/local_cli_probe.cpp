@@ -17,7 +17,10 @@ Result<HttpResponse> WinHttpTransport::post(const HttpRequest&) {
     ++calls.http;
     return AppError::RemoteNetworkError;
 }
-Result<std::string> WindowsOpenAiSecrets::openAiKey() const {
+Result<std::string> WindowsApiSecrets::credentialScope(RemoteService) {
+    return std::string("fixture");
+}
+Result<std::string> WindowsApiSecrets::apiKey(RemoteService) const {
     ++calls.secrets;
     return std::string("fixture");
 }

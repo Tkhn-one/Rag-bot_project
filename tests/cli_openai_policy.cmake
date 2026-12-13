@@ -3,7 +3,7 @@ set(db "${BUILD_DIR}/openai-cli-${id}.sqlite")
 set(question "Какой срок приёмки?")
 
 function(check_cli expected pattern)
-    execute_process(COMMAND "${CMAKE_COMMAND}" -E env --unset=OPENAI_API_KEY "${CLI}" ${ARGN}
+    execute_process(COMMAND "${CMAKE_COMMAND}" -E env --unset=OPENAI_API_KEY --unset=XAI_API_KEY --unset=GROQ_API_KEY "${CLI}" ${ARGN}
                     RESULT_VARIABLE status OUTPUT_VARIABLE output ERROR_VARIABLE error ENCODING UTF-8)
     if(NOT "${status}" STREQUAL "${expected}" OR NOT "${output}${error}" MATCHES "${pattern}")
         message(FATAL_ERROR "CLI expected ${expected}, got ${status}\n${output}${error}")
@@ -18,6 +18,13 @@ check_cli(1 "Внешняя обработка запрещена" --db "${db}" 
 check_cli(0 "Документ 1: AllowRemote" --policy "${db}" document 1 allow-remote)
 check_cli(1 "Ключ OpenAI отсутствует" --db "${db}" --openai --model gpt-5.4-mini-2026-03-17
                                       --dev-env-key --credential-scope cli-test "${question}")
+check_cli(2 "--allow-groq" --db "${db}" --groq --dev-env-key "${question}")
+check_cli(1 "Ключ GroqCloud отсутствует" --db "${db}" --groq --allow-groq --model openai/gpt-oss-120b --dev-env-key "${question}")
+check_cli(2 "rag_cli" --db "${db}" --groq --allow-xai --dev-env-key "${question}")
+check_cli(2 "--allow-xai" --db "${db}" --grok --dev-env-key "${question}")
+check_cli(1 "Ключ xAI отсутствует" --db "${db}" --grok --allow-xai --model grok-4.7 --dev-env-key "${question}")
 check_cli(0 "Документ 1: LocalOnly" --policy "${db}" document 1 local-only)
 check_cli(1 "Внешняя обработка запрещена" --db "${db}" --openai --dev-env-key "${question}")
+check_cli(1 "Внешняя обработка запрещена" --db "${db}" --grok --allow-xai --dev-env-key "${question}")
+check_cli(1 "Внешняя обработка запрещена" --db "${db}" --groq --allow-groq --dev-env-key "${question}")
 file(REMOVE "${db}")

@@ -16,7 +16,7 @@ class IHistoryStore;
 class ICitationSource;
 class IKnowledgeStore;
 
-std::string_view describeError(AppError error);
+std::string describeError(AppError error, std::string provider = "OpenAI");
 int runSourceCli(IHistoryStore& history, ICitationSource& sources, std::size_t entry, std::size_t claim,
                  std::ostream& output, std::ostream& errors);
 int runHistoryCli(IHistoryStore& store, bool clear, std::ostream& output, std::ostream& errors);
@@ -24,6 +24,7 @@ int runPolicyCli(IKnowledgeStore& store, std::optional<DocumentId> document, std
                  std::ostream& output, std::ostream& errors);
 
 int runCli(IndexingService& index, RagService& rag, std::span<const std::filesystem::path> files,
-           std::string question, const ModelProfile& profile, std::ostream& output, std::ostream& errors);
+           std::string question, const ModelProfile& profile, std::ostream& output, std::ostream& errors,
+           std::string provider = "OpenAI");
 
 }  // namespace rag

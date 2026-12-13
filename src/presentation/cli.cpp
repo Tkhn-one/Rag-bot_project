@@ -5,7 +5,7 @@
 
 namespace rag {
 
-std::string_view describeError(AppError error) {
+std::string describeError(AppError error, std::string provider) {
     switch (error) {
     case AppError::UnsupportedFormat:
         return "Выберите файл с расширением .txt, .pdf или .docx.";
@@ -24,29 +24,29 @@ std::string_view describeError(AppError error) {
     case AppError::InvalidGeneration:
         return "Провайдер вернул ответ в неожиданном формате.";
     case AppError::RemoteContextTooLarge:
-        return "Запрос превышает допустимый размер для OpenAI. Сократите вопрос.";
+        return "Запрос превышает допустимый размер для " + provider + ". Сократите вопрос.";
     case AppError::ApiKeyMissing:
-        return "Ключ OpenAI отсутствует в выбранном источнике.";
+        return "Ключ " + provider + " отсутствует в выбранном источнике.";
     case AppError::ApiKeyUnavailable:
-        return "Не удалось прочитать ключ OpenAI или ключ имеет неверный формат.";
+        return "Не удалось прочитать ключ " + provider + " или ключ имеет неверный формат.";
     case AppError::RemoteUnauthorized:
-        return "OpenAI отклонил ключ (HTTP 401).";
+        return provider + " отклонил ключ (HTTP 401).";
     case AppError::RemoteForbidden:
-        return "OpenAI запретил доступ (HTTP 403). Проверьте доступ проекта к API и модели.";
+        return provider + " запретил доступ (HTTP 403). Проверьте доступ проекта к API и модели.";
     case AppError::RemoteRateLimited:
-        return "OpenAI ограничил запросы или исчерпана квота (HTTP 429).";
+        return provider + " ограничил запросы или исчерпана квота (HTTP 429).";
     case AppError::RemoteServiceUnavailable:
-        return "OpenAI временно недоступен (HTTP 5xx).";
+        return provider + " временно недоступен (HTTP 5xx).";
     case AppError::RemoteHttpError:
-        return "OpenAI отклонил запрос. Проверьте выбранную модель.";
+        return provider + " отклонил запрос. Проверьте выбранную модель.";
     case AppError::RemoteNetworkError:
-        return "Не удалось установить защищённое соединение с OpenAI или прочитать ответ.";
+        return "Не удалось установить защищённое соединение с " + provider + " или прочитать ответ.";
     case AppError::RemoteTimeout:
-        return "Истекло время ожидания ответа OpenAI.";
+        return "Истекло время ожидания ответа " + provider + ".";
     case AppError::RemoteRefusal:
-        return "Модель OpenAI отказалась отвечать на этот вопрос.";
+        return "Модель " + provider + " отказалась отвечать на этот вопрос.";
     case AppError::RemoteIncomplete:
-        return "OpenAI вернул незавершённый ответ.";
+        return provider + " вернул незавершённый ответ.";
     case AppError::RemoteProcessingDenied:
         return "Внешняя обработка запрещена. Для неё требуется разрешение библиотеки и каждого документа.";
     case AppError::Cancelled:
@@ -242,7 +242,8 @@ int runPolicyCli(IKnowledgeStore& store, std::optional<DocumentId> document, std
 }
 
 int runCli(IndexingService& index, RagService& rag, std::span<const std::filesystem::path> files,
-           std::string question, const ModelProfile& profile, std::ostream& output, std::ostream& errors) {
+           std::string question, const ModelProfile& profile, std::ostream& output, std::ostream& errors,
+           std::string provider) {
     std::size_t failedImports = 0;
     for (const auto& file : files) {
         const auto imported = index.import(file);
@@ -276,7 +277,7 @@ int runCli(IndexingService& index, RagService& rag, std::span<const std::filesys
     const int status = failedImports == 0 ? 0 : 1;
     const auto result = rag.ask(std::move(question));
     if (const auto* error = std::get_if<AppError>(&result)) {
-        errors << describeError(*error) << '\n';
+        errors << describeError(*error, provider) << '\n';
         return 1;
     }
 

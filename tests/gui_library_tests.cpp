@@ -18,6 +18,7 @@
 #include <QTextEdit>
 #include <QComboBox>
 #include <QInputDialog>
+#include <QLineEdit>
 #include <atomic>
 #include <iostream>
 #include <stdexcept>
@@ -111,14 +112,15 @@ int main(int argc, char** argv) {
         };
         std::atomic_int generatorCalls = 0;
         std::atomic_bool generationEntered = false;
+        auto expectedKeyOwner = rag::GuiProvider::Grok;
         int keyWrites = 0, keyRemovals = 0;
         rag::GuiQuestionServices questions;
-        questions.saveKey = [&](std::wstring_view key) -> rag::Result<bool> {
-            require(key == L"fixture-key", "expected masked fixture key");
+        questions.saveKey = [&](rag::GuiProvider kind, std::wstring_view key) -> rag::Result<bool> {
+            require(kind == expectedKeyOwner && key == L"fixture-key", "expected masked fixture key");
             ++keyWrites;
             return true;
         };
-        questions.removeKey = [&]() -> rag::Result<bool> { ++keyRemovals; return true; };
+        questions.removeKey = [&](rag::GuiProvider kind) -> rag::Result<bool> { require(kind == expectedKeyOwner, "remove selected key"); ++keyRemovals; return true; };
         questions.ask = [&](rag::LibrarySession& session, const rag::QuestionSettings& settings, std::string text,
                            std::stop_token stop) -> rag::Result<rag::Answer> {
             class Probe final : public rag::ILlmProvider {
@@ -126,7 +128,7 @@ int main(int argc, char** argv) {
                 Probe(rag::GuiProvider kind, std::atomic_int& calls, std::atomic_bool& entered)
                     : kind_(kind), calls_(calls), entered_(entered) {}
                 rag::ModelProfile profile() const override {
-                    return {kind_ == rag::GuiProvider::OpenAI ? rag::ProcessingType::Remote : rag::ProcessingType::Local,
+                    return {rag::isRemote(kind_) ? rag::ProcessingType::Remote : rag::ProcessingType::Local,
                             "gui-test"};
                 }
                 rag::Result<rag::GenerationResult> generate(const rag::GenerationRequest& request) override {
@@ -256,6 +258,10 @@ int main(int argc, char** argv) {
         citationSource.fail = false;
         auto* provider = window.findChild<QComboBox*>("provider");
         provider->setCurrentIndex(1);
+        QTimer::singleShot(0, [] {
+            auto* box = qobject_cast<QMessageBox*>(QApplication::activeModalWidget());
+            if (box) box->button(QMessageBox::Yes)->click();
+        });
         window.askQuestion("Budget");
         waitUntil([&] { return !window.isBusy(); });
         require(history->count() == 2 && history->currentRow() == 1 && generatorCalls == 1,
@@ -293,11 +299,31 @@ int main(int argc, char** argv) {
                 }
             }
         });
-        keyDialog.start();
-        saveKey->click();
-        removeKey->click();
-        keyDialog.stop();
-        require(keyWrites == 1 && keyRemovals == 1 && generatorCalls == 2, "key settings perform no generation");
+        provider->setCurrentIndex(provider->findData(static_cast<int>(rag::GuiProvider::OpenAI)));
+        for (auto kind : {rag::GuiProvider::Grok, rag::GuiProvider::GroqCloud}) {
+            expectedKeyOwner = kind;
+            provider->setCurrentIndex(provider->findData(static_cast<int>(kind)));
+            if (kind == rag::GuiProvider::GroqCloud) {
+                auto* model = window.findChild<QLineEdit*>("groqModel");
+                require(model && !model->isHidden() && model->text() == "openai/gpt-oss-120b", "GroqCloud model");
+            }
+            bool consent = false;
+            QTimer::singleShot(0, [&] {
+                auto* box = qobject_cast<QMessageBox*>(QApplication::activeModalWidget());
+                if (!box) return;
+                consent = box->text().contains(kind == rag::GuiProvider::Grok ? "xAI" : "GroqCloud") &&
+                          box->defaultButton() == box->button(QMessageBox::No);
+                box->button(QMessageBox::No)->click();
+            });
+            window.askQuestion("Budget");
+            require(consent && !window.isBusy(), "switching recipients needs fresh consent");
+            keyDialog.start();
+            saveKey->click();
+            removeKey->click();
+            keyDialog.stop();
+        }
+        provider->setCurrentIndex(0);
+        require(keyWrites == 2 && keyRemovals == 2 && generatorCalls == 2, "key settings perform no generation");
         require(russianConfirmation, "confirmation has Russian buttons with No as default and escape");
         history->setCurrentRow(0);
         window.askQuestion("Orion");

@@ -214,6 +214,8 @@ if(BUILD_TESTING)
 
     add_executable(rag_openai_tests tests/openai_tests.cpp)
     target_link_libraries(rag_openai_tests PRIVATE rag_infrastructure rag_json)
+    add_test(NAME groqcloud_responses COMMAND rag_openai_tests groq)
+    add_test(NAME xai_responses COMMAND rag_openai_tests grok)
     foreach(case IN ITEMS request errors budget)
         add_test(NAME openai_${case} COMMAND rag_openai_tests ${case})
     endforeach()

@@ -33,8 +33,12 @@
 
 namespace rag {
 namespace {
-QString errorText(AppError error) {
-    const auto text = describeError(error);
+const char* recipient(GuiProvider kind) {
+    if (kind == GuiProvider::GroqCloud) return "GroqCloud (Groq)";
+    return kind == GuiProvider::Grok ? "xAI" : "OpenAI";
+}
+QString errorText(AppError error, GuiProvider kind = GuiProvider::OpenAI) {
+    const auto text = describeError(error, recipient(kind));
     return QString::fromUtf8(text.data(), static_cast<qsizetype>(text.size()));
 }
 QString policyText(DocumentPolicy policy) {
@@ -188,6 +192,8 @@ LibraryWindow::LibraryWindow(OpenLibrary open, OpenEmbeddings embeddings, const 
     provider_->setObjectName("provider");
     provider_->addItem("Тестовый поиск", static_cast<int>(GuiProvider::Mock));
     provider_->addItem("OpenAI API", static_cast<int>(GuiProvider::OpenAI));
+    provider_->addItem("Grok (xAI)", static_cast<int>(GuiProvider::Grok));
+    provider_->addItem("GroqCloud (Groq)", static_cast<int>(GuiProvider::GroqCloud));
     if (questions_.localAvailable) {
         provider_->addItem("Локальная Qwen3-4B", static_cast<int>(GuiProvider::Local));
         if (!localModel_.isEmpty()) provider_->setCurrentIndex(provider_->findData(static_cast<int>(GuiProvider::Local)));
@@ -196,28 +202,47 @@ LibraryWindow::LibraryWindow(OpenLibrary open, OpenEmbeddings embeddings, const 
     remoteModel_ = new QLineEdit("gpt-5.4-mini-2026-03-17");
     remoteModel_->setPlaceholderText("ID модели OpenAI");
     settings->addWidget(remoteModel_, 1);
+    grokModel_ = new QLineEdit("grok-4.7");
+    grokModel_->setPlaceholderText("ID модели Grok (xAI)");
+    settings->addWidget(grokModel_, 1);
+    groqModel_ = new QLineEdit("openai/gpt-oss-120b");
+    groqModel_->setObjectName("groqModel");
+    groqModel_->setPlaceholderText("ID модели GroqCloud");
+    settings->addWidget(groqModel_, 1);
     if (questions_.localAvailable) button(settings, "GGUF генератора", [this] {
         const auto path = QFileDialog::getOpenFileName(this, "Локальный генератор", {}, "GGUF (*.gguf)");
         if (!path.isEmpty()) { localModel_ = path; report("Генератор: " + QFileInfo(path).fileName()); }
     }, false);
-    button(settings, "Сохранить ключ", [this] {
+    auto* save = button(settings, "Сохранить ключ", [this] {
         if (!questions_.saveKey) return;
+        const auto kind = static_cast<GuiProvider>(provider_->currentData().toInt());
         bool accepted = false;
-        auto key = QInputDialog::getText(this, "OpenAI", "API-ключ", QLineEdit::Password, {}, &accepted);
+        auto key = QInputDialog::getText(this, recipient(kind), "API-ключ", QLineEdit::Password, {}, &accepted);
         if (!accepted || key.isEmpty()) return;
         auto secret = key.toStdWString();
-        const auto result = questions_.saveKey(secret);
+        const auto result = questions_.saveKey(kind, secret);
         std::fill(secret.begin(), secret.end(), L'\0');
         key.fill(QChar(0));
-        if (auto* error = std::get_if<AppError>(&result)) report(errorText(*error));
+        if (auto* error = std::get_if<AppError>(&result)) report(errorText(*error, kind));
         else report("Ключ сохранён в Windows Credential Manager.");
     }, false);
-    button(settings, "Удалить ключ", [this] {
-        if (!questions_.removeKey || !confirm(this, "OpenAI", "Удалить сохранённый API-ключ?")) return;
-        const auto result = questions_.removeKey();
-        if (auto* error = std::get_if<AppError>(&result)) report(errorText(*error));
+    auto* remove = button(settings, "Удалить ключ", [this] {
+        const auto kind = static_cast<GuiProvider>(provider_->currentData().toInt());
+        if (!questions_.removeKey || !confirm(this, recipient(kind), "Удалить сохранённый API-ключ?")) return;
+        const auto result = questions_.removeKey(kind);
+        if (auto* error = std::get_if<AppError>(&result)) report(errorText(*error, kind));
         else report("Ключ удалён.");
     }, false);
+    const auto updateProvider = [this, save, remove] {
+        const auto kind = static_cast<GuiProvider>(provider_->currentData().toInt());
+        remoteModel_->setVisible(kind == GuiProvider::OpenAI);
+        grokModel_->setVisible(kind == GuiProvider::Grok);
+        groqModel_->setVisible(kind == GuiProvider::GroqCloud);
+        save->setVisible(isRemote(kind));
+        remove->setVisible(isRemote(kind));
+    };
+    connect(provider_, &QComboBox::currentIndexChanged, this, updateProvider);
+    updateProvider();
     layout->addLayout(settings);
     auto* chat = new QHBoxLayout;
     question_ = new QLineEdit;
@@ -318,6 +343,8 @@ void LibraryWindow::setBusy(bool busy) {
     cancel_->setEnabled(busy);
     provider_->setEnabled(!busy);
     remoteModel_->setEnabled(!busy);
+    grokModel_->setEnabled(!busy);
+    groqModel_->setEnabled(!busy);
     question_->setEnabled(!busy && opened_);
     history_->setEnabled(!busy);
     citations_->setEnabled(!busy);
@@ -467,14 +494,21 @@ void LibraryWindow::askQuestion(QString text) {
     if (!opened_ || busy_ || !questions_.ask || text.trimmed().isEmpty()) return;
     const auto kind = static_cast<GuiProvider>(provider_->currentData().toInt());
     if (kind == GuiProvider::Local && localModel_.isEmpty()) { report("Выберите GGUF генератора."); return; }
-    QuestionSettings settings{kind, remoteModel_->text().trimmed().toStdString(), pathOf(localModel_)};
-    if (kind == GuiProvider::OpenAI && settings.remoteModel.empty()) { report("Укажите модель OpenAI."); return; }
+    const auto* model = kind == GuiProvider::GroqCloud ? groqModel_ :
+                        kind == GuiProvider::Grok ? grokModel_ : remoteModel_;
+    QuestionSettings settings{kind, model->text().trimmed().toStdString(), pathOf(localModel_)};
+    if (isRemote(kind)) {
+        if (settings.remoteModel.empty()) { report("Укажите ID модели."); return; }
+        if (!confirm(this, "Внешняя обработка",
+                     QString("Разрешить отправку вопроса и фрагментов документов в %1? "
+                             "При попадании в кэш отправки не будет.").arg(recipient(kind)))) return;
+    }
     question_->clear();
     start([this, settings, text](auto stop, auto& session, bool& selectNewestAnswer) {
         const auto result = questions_.ask(session, settings, text.toStdString(), stop);
         selectNewestAnswer = std::holds_alternative<Answer>(result);
         const auto message = std::holds_alternative<AppError>(result)
-            ? errorText(std::get<AppError>(result))
+            ? errorText(std::get<AppError>(result), settings.provider)
             : (std::get<Answer>(result).fromCache() ? QString("Ответ из кэша.") : QString("Вопрос обработан."));
         QMetaObject::invokeMethod(this, [this, message] { report(message); }, Qt::QueuedConnection);
     }, true);
@@ -526,8 +560,8 @@ void LibraryWindow::changePrivacy(bool library, DocumentPolicy policy) {
     const auto id = selectedId();
     if (!library && !id) { report("Выберите документ."); return; }
     if (policy == DocumentPolicy::AllowRemote && !confirm(this, "Приватность",
-        library ? "Разрешить отправку контекста библиотеки в OpenAI при отдельном разрешении всех документов?"
-                : "Разрешить отправку фрагментов выбранного документа в OpenAI?")) return;
+        library ? "Разрешить внешнюю обработку библиотеки? Каждый документ и получателя нужно подтвердить отдельно."
+                : "Разрешить внешнюю обработку фрагментов выбранного документа? Получателя нужно подтвердить отдельно.")) return;
     start([this, library, id, policy](auto, auto& session, auto&) {
         auto result = library ? session.store->setLibraryPolicy(policy) : session.store->setDocumentPolicy(id, policy);
         const auto message = std::holds_alternative<AppError>(result) ? errorText(std::get<AppError>(result)) : policyText(policy);
