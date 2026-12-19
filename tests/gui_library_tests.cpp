@@ -465,6 +465,30 @@ int main(int argc, char** argv) {
                 "bounded denial list");
         closed->click();
         checkSelection(7);
+
+        // A previous library in the selected folder already owns copies of both files.
+        const auto shared = root.filePath("shared");
+        require(root.mkdir("shared"), "create shared import folder");
+        const auto original = QDir(shared).filePath("ТЗ — Север.txt");
+        const auto previous = root.filePath("previous.txt");
+        write(original, "Original project material");
+        write(previous, "Only in the previous library");
+        window.openPath(QDir(shared).filePath("previous.sqlite"), true);
+        waitUntil([&] { return !window.isBusy(); });
+        window.importFiles({original, previous});
+        waitUntil([&] { return !window.isBusy(); });
+        require(table->rowCount() == 2, "create managed copies");
+        window.openPath(root.filePath("fresh.sqlite"), true);
+        waitUntil([&] { return !window.isBusy(); });
+        window.importFiles({}, shared);
+        waitUntil([&] { return !window.isBusy(); });
+        require(table->rowCount() == 1 && table->item(0, 1)->text() == "ТЗ — Север.txt",
+                "folder import must preserve the original name and skip another library's copies");
+        write(QDir(shared).filePath("sources/notes.txt"), "Ordinary nested document");
+        window.importFiles({}, shared);
+        waitUntil([&] { return !window.isBusy(); });
+        require(table->rowCount() == 2 && table->item(1, 1)->text() == "notes.txt",
+                "ordinary files in a folder named sources remain importable");
         std::cout << "Mixed folder, cancellation, persistence, update and confirmed deletion verified.\n";
         return 0;
     } catch (const std::exception& error) {

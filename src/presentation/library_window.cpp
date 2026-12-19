@@ -655,7 +655,10 @@ void LibraryWindow::importFiles(QStringList files, QString folder) {
                 return;
             }
             QDirIterator iter(folder, {"*.txt", "*.pdf", "*.docx"}, QDir::Files | QDir::NoSymLinks, QDirIterator::Subdirectories);
-            while (!stop.stop_requested() && iter.hasNext()) files.append(iter.next());
+            while (!stop.stop_requested() && iter.hasNext()) {
+                const auto file = iter.next();
+                if (!session.store->isManagedSourcePath(pathOf(file))) files.append(file);
+            }
         }
         files.removeDuplicates();
         std::sort(files.begin(), files.end());

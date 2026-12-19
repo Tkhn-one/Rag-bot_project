@@ -122,6 +122,9 @@ public:
 
     virtual ~IKnowledgeStore() = default;
 
+    // Folder discovery must not treat a store's private copies as new input.
+    virtual bool isManagedSourcePath(const std::filesystem::path&) const { return false; }
+
     using ParseSource = std::function<Result<ParsedSource>(const std::filesystem::path&)>;
     virtual Result<ImportReport> importSource(const std::filesystem::path& path, const ParseSource& parse);
     virtual Result<ImportReport> importSource(const std::filesystem::path& path, const ParseSource& parse,

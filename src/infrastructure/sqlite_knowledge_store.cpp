@@ -1081,6 +1081,17 @@ Result<std::size_t> SqliteKnowledgeStore::cleanupSources() {
     return pending;
 }
 
+bool SqliteKnowledgeStore::isManagedSourcePath(const std::filesystem::path& path) const {
+    const auto directory = path.parent_path();
+    if (_wcsicmp(directory.parent_path().filename().c_str(), L"sources") != 0) return false;
+    const auto id = directory.filename().wstring();
+    if (id.size() != 32 || id.find_first_not_of(L"0123456789abcdef") != id.npos) return false;
+    const auto stem = encodeUtf8(path.stem().wstring());
+    if (!stem || sourceExtension(path).empty()) return false;
+    const std::string_view name(*stem);
+    return validDigest(name.starts_with("partial-") ? name.substr(8) : name);
+}
+
 Result<bool> SqliteKnowledgeStore::setLibraryPolicy(DocumentPolicy policy) {
     constexpr DocumentId libraryId = 1;
     return changePolicy(database_.get(), {&libraryId, 1}, policy, "SELECT policy FROM library WHERE id = ?1",

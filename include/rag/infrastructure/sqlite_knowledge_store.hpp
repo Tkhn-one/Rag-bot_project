@@ -13,6 +13,7 @@ public:
     static Result<std::unique_ptr<SqliteKnowledgeStore>> open(const std::filesystem::path& path,
                                                               bool createIfMissing = true);
     static Result<std::unique_ptr<SqliteKnowledgeStore>> openInMemory();
+    bool isManagedSourcePath(const std::filesystem::path& path) const override;
 
     Result<ImportReport> importSource(const std::filesystem::path& path, const ParseSource& parse) override;
     Result<ImportReport> importSource(const std::filesystem::path& path, const ParseSource& parse,
