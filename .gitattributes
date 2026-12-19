@@ -1,1 +1,4 @@
 *.pdf binary
+data/demo/*.docx binary
+# Keep the exact demo bytes in checkouts and source archives (packaging/demo.sha256).
+data/demo/*.txt -text whitespace=cr-at-eol

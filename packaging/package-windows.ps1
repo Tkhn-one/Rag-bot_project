@@ -95,7 +95,15 @@ try {
     }
     Copy-Item -LiteralPath $embedding (Join-Path $models 'Qwen3-Embedding-0.6B-Q8_0.gguf')
     if ($fat) { Copy-Item -LiteralPath $generation (Join-Path $models 'Qwen3-4B-Q4_K_M.gguf') }
-    Copy-Item -LiteralPath (Join-Path $root 'data/demo') -Destination $stage -Recurse
+    # Never publish a user's database, saved copies or other files left in demo.
+    $demo = New-Item -ItemType Directory -Path (Join-Path $stage 'demo')
+    $manifest = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'demo.sha256') -Encoding UTF8
+    foreach ($entry in $manifest) {
+        if ($entry -notmatch '^([0-9a-f]{64})  ([^/\\:]+\.(?:txt|pdf|docx))$') { throw 'Invalid demo manifest.' }
+        $source = Get-VerifiedFile (Join-Path $root "data/demo/$($Matches[2])") $Matches[1]
+        Copy-Item -LiteralPath $source -Destination $demo.FullName
+    }
+    if (@(Get-ChildItem -LiteralPath $demo.FullName -File).Count -ne 9) { throw 'Expected nine demo files.' }
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'START.txt') $stage
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'THIRD-PARTY.txt') $licenses
 
@@ -113,8 +121,19 @@ try {
     if ($LASTEXITCODE) { throw 'Failed to extract Qt license texts.' }
 
     $pending = Join-Path $work "$name.zip"
-    & $tar -a -cf $pending --options 'zip:compression=store' -C $work $name
-    if ($LASTEXITCODE) { throw 'Failed to create ZIP.' }
+    # Windows tar can encode Cyrillic paths in the OEM code page and lose the em dash.
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    [IO.Compression.ZipFile]::CreateFromDirectory($stage, $pending,
+        [IO.Compression.CompressionLevel]::NoCompression, $true, [Text.Encoding]::UTF8)
+    $zip = [IO.Compression.ZipFile]::OpenRead($pending)
+    try {
+        $paths = $zip.Entries | ForEach-Object { $_.FullName.Replace('\', '/') }
+        foreach ($file in Get-ChildItem -LiteralPath $demo.FullName -File) {
+            if ($paths -cnotcontains "$name/demo/$($file.Name)") { throw "Invalid ZIP path for $($file.Name)" }
+        }
+    } finally {
+        $zip.Dispose()
+    }
     Move-Item -LiteralPath $pending -Destination $archive
     Get-FileHash -LiteralPath $archive
 } finally {
