@@ -242,7 +242,18 @@ Result<GenerationResult> CachingLlmProvider::generate(const GenerationRequest& r
     return result;
 }
 
-Result<Answer> RagService::ask(std::string text, std::stop_token stop) {
+RemoteAccess assessRemoteAccess(const LibrarySnapshot& library) {
+    RemoteAccess access;
+    access.libraryAllowed = library.policy == DocumentPolicy::AllowRemote;
+    for (std::size_t i = 0; i < library.documents.size(); ++i) {
+        const auto& document = library.documents[i];
+        if (document.policy() != DocumentPolicy::AllowRemote)
+            access.closed.push_back({i, document.source()});
+    }
+    return access;
+}
+
+Result<Answer> RagService::ask(std::string text, std::stop_token stop, RemoteAccess* denial) {
     if (stop.stop_requested()) return AppError::Cancelled;
     const auto question = Question::fromText(text);
     if (const auto* error = std::get_if<AppError>(&question)) {
@@ -252,13 +263,14 @@ Result<Answer> RagService::ask(std::string text, std::stop_token stop) {
     const auto& query = std::get<Question>(question);
     const auto profile = provider_.profile();
     if (profile.processing == ProcessingType::Remote) {
-        return store_.runRemoteQuestion([&] { return askWithProfile(text, query, profile, stop); });
+        return store_.runRemoteQuestion([&] { return askWithProfile(text, query, profile, stop, denial); });
     }
-    return askWithProfile(text, query, profile, stop);
+    return askWithProfile(text, query, profile, stop, nullptr);
 }
 
 Result<Answer> RagService::askWithProfile(const std::string& text, const Question& query,
-                                         const ModelProfile& configuredProfile, std::stop_token stop) {
+                                         const ModelProfile& configuredProfile, std::stop_token stop,
+                                         RemoteAccess* denial) {
     if (stop.stop_requested()) return AppError::Cancelled;
     const auto snapshot = store_.snapshot();
     if (const auto* error = std::get_if<AppError>(&snapshot)) {
@@ -267,12 +279,12 @@ Result<Answer> RagService::askWithProfile(const std::string& text, const Questio
 
     const auto& library = std::get<LibrarySnapshot>(snapshot);
     const auto& documents = library.documents;
-    if (configuredProfile.processing == ProcessingType::Remote &&
-        (library.policy != DocumentPolicy::AllowRemote ||
-         !std::ranges::all_of(documents, [](const IndexedDocument& document) {
-             return document.policy() == DocumentPolicy::AllowRemote;
-         }))) {
-        return AppError::RemoteProcessingDenied;
+    if (configuredProfile.processing == ProcessingType::Remote) {
+        auto access = assessRemoteAccess(library);
+        if (!access.allowed()) {
+            if (denial) *denial = std::move(access);
+            return AppError::RemoteProcessingDenied;
+        }
     }
     auto profile = configuredProfile;
     if (profile.processing == ProcessingType::Remote) {

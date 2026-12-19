@@ -254,9 +254,18 @@ void requestAndPrivacy() {
     Scenario test{*store};
     addDocuments(*store);
     value(store->setDocumentPolicy(1, DocumentPolicy::AllowRemote), "grant one selected document");
-    requireError(test.rag.ask(question), AppError::RemoteProcessingDenied, "closed library");
+    RemoteAccess denial;
+    requireError(test.rag.ask(question, {}, &denial), AppError::RemoteProcessingDenied, "closed library");
+    require(!denial.libraryAllowed && denial.closed.size() == 1 && denial.closed.front().source == "source-only.docx",
+            "report both library and document restrictions");
+    value(store->setDocumentPolicy(2, DocumentPolicy::AllowRemote), "allow all documents");
+    requireError(test.rag.ask(question, {}, &denial), AppError::RemoteProcessingDenied, "library alone blocks");
+    require(!denial.libraryAllowed && denial.closed.empty(), "library-only denial");
+    value(store->setDocumentPolicy(2, DocumentPolicy::LocalOnly), "restore closed document");
     value(store->setLibraryPolicy(DocumentPolicy::AllowRemote), "grant library");
-    requireError(test.rag.ask(question), AppError::RemoteProcessingDenied, "closed second document");
+    requireError(test.rag.ask(question, {}, &denial), AppError::RemoteProcessingDenied, "closed second document");
+    require(denial.libraryAllowed && denial.closed.size() == 1 && denial.closed.front().source == "source-only.docx",
+            "document-only denial");
     require(test.retriever.reads == 0 && test.cache.reads == 0 && test.cache.writes == 0 &&
                 test.transport.calls == 0 && test.secrets.reads == 0 && test.scopeReads == 0 && value(store->history(), "history").empty(),
             "privacy denial must precede retrieval, cache, credentials and HTTP");

@@ -124,7 +124,7 @@ int main(int argc, char** argv) {
         };
         questions.removeKey = [&](rag::GuiProvider kind) -> rag::Result<bool> { require(kind == expectedKeyOwner, "remove selected key"); ++keyRemovals; return true; };
         questions.ask = [&](rag::LibrarySession& session, const rag::QuestionSettings& settings, std::string text,
-                           std::stop_token stop) -> rag::Result<rag::Answer> {
+                           std::stop_token stop, rag::RemoteAccess& denial) -> rag::Result<rag::Answer> {
             class Probe final : public rag::ILlmProvider {
             public:
                 Probe(rag::GuiProvider kind, std::atomic_int& calls, std::atomic_bool& entered)
@@ -148,7 +148,8 @@ int main(int argc, char** argv) {
             } provider(settings.provider, generatorCalls, generationEntered);
             rag::ValidatingLlmProvider valid(provider);
             rag::CachingLlmProvider cached(valid, *session.cache);
-            return rag::RagService(*session.store, *session.retriever, cached, session.history).ask(std::move(text), stop);
+            return rag::RagService(*session.store, *session.retriever, cached, session.history)
+                .ask(std::move(text), stop, &denial);
         };
         rag::LibraryWindow window(open, {}, reader,
                                   [](const auto& path) { return rag::isLocalStoragePath(path); }, std::move(questions));
@@ -272,6 +273,22 @@ int main(int argc, char** argv) {
         require(confirmations == 1 && table->item(0, 4)->text() == "Разрешена отправка" &&
                 table->item(1, 4)->text() == "Только локально" && table->item(2, 4)->text() == "Разрешена отправка",
                 "one confirmation applies only to Ctrl-selected documents");
+        auto* summary = window.findChild<QLabel*>("privacySummary");
+        auto* provider = window.findChild<QComboBox*>("provider");
+        require(summary && summary->text() == "Разрешено 2 из 3 документов", "mixed permissions summary");
+        provider->setCurrentIndex(1);
+        require(table->item(1, 4)->font().bold() && table->item(1, 1)->background().style() != Qt::NoBrush &&
+                table->item(0, 1)->background().style() == Qt::NoBrush, "only closed rows highlighted");
+        auto* closed = action("Выделить закрытые");
+        allButton->click();
+        click(closed, closed->rect().center());
+        QCoreApplication::processEvents();
+        checkSelection(1);
+        require(table->selectionModel()->isRowSelected(1) && table->item(1, 4)->text() == "Только локально",
+                "selecting closed documents replaces selection without granting permission");
+        provider->setCurrentIndex(0);
+        require(!table->item(1, 4)->font().bold() && table->item(1, 1)->background().style() == Qt::NoBrush,
+                "local processing clears highlighting");
         allButton->click();
         action("Закрыть выбранные")->click();
         waitUntil([&] { return !window.isBusy(); });
@@ -311,7 +328,6 @@ int main(int argc, char** argv) {
         require(source->toPlainText().isEmpty() && source->extraSelections().empty() && !openCopy->isEnabled(),
                 "failed copy revalidation must clear previous source");
         citationSource.fail = false;
-        auto* provider = window.findChild<QComboBox*>("provider");
         provider->setCurrentIndex(1);
         QTimer::singleShot(0, [] {
             auto* box = qobject_cast<QMessageBox*>(QApplication::activeModalWidget());
@@ -321,6 +337,10 @@ int main(int argc, char** argv) {
         waitUntil([&] { return !window.isBusy(); });
         require(history->count() == 2 && history->currentRow() == 1 && generatorCalls == 1,
                 "remote refusal keeps the current entry");
+        const auto refusal = results->item(results->count() - 1)->text();
+        require(refusal.contains("Для библиотеки") && refusal.contains("Только локально (3)") &&
+                refusal.contains("test.txt") && refusal.contains("protocol.pdf") && refusal.contains("register.docx"),
+                "denial names the library restriction and each closed document");
         provider->setCurrentIndex(0);
         window.askQuestion("Budget cancel");
         waitUntil([&] { return generationEntered.load(); });
@@ -424,6 +444,27 @@ int main(int argc, char** argv) {
         confirm.stop();
         require(contextExplained, "deletion confirmation explains that uncited context is included");
         require(table->rowCount() == 2, "confirmed deletion removes the document");
+        const int callsBeforeDenial = generatorCalls.load();
+        QStringList extra;
+        for (int i = 0; i < 5; ++i) {
+            extra << root.filePath(QStringLiteral("private-%1.txt").arg(i));
+            write(extra.last(), QByteArray::number(i) + " private document");
+        }
+        window.importFiles(extra);
+        waitUntil([&] { return !window.isBusy(); });
+        provider->setCurrentIndex(1);
+        QTimer::singleShot(0, [] {
+            if (auto* box = qobject_cast<QMessageBox*>(QApplication::activeModalWidget()))
+                box->button(QMessageBox::Yes)->click();
+        });
+        window.askQuestion("Budget");
+        waitUntil([&] { return !window.isBusy(); });
+        const auto limited = results->item(results->count() - 1)->text();
+        require(limited.contains("Только локально (7)") && limited.contains("ещё 2") &&
+                !limited.contains(table->item(5, 1)->text()) && generatorCalls == callsBeforeDenial,
+                "bounded denial list");
+        closed->click();
+        checkSelection(7);
         std::cout << "Mixed folder, cancellation, persistence, update and confirmed deletion verified.\n";
         return 0;
     } catch (const std::exception& error) {

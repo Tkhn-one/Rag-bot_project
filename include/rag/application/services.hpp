@@ -6,6 +6,18 @@ namespace rag {
 
 Result<CharacterRange> locateQuote(std::string_view block, const Citation& citation);
 
+struct RemoteAccess {
+    struct ClosedDocument {
+        std::size_t index;
+        std::string source;
+    };
+    bool libraryAllowed = false;
+    std::vector<ClosedDocument> closed;
+    bool allowed() const noexcept { return libraryAllowed && closed.empty(); }
+};
+
+RemoteAccess assessRemoteAccess(const LibrarySnapshot& library);
+
 class IndexingService {
 public:
     IndexingService(const IDocumentReader& reader, IKnowledgeStore& store)
@@ -50,11 +62,11 @@ public:
                ILlmProvider& provider, IHistoryStore* history = nullptr)
         : store_(store), retriever_(retriever), provider_(provider), history_(history) {}
 
-    Result<Answer> ask(std::string question, std::stop_token stop = {});
+    Result<Answer> ask(std::string question, std::stop_token stop = {}, RemoteAccess* denial = nullptr);
 
 private:
     Result<Answer> askWithProfile(const std::string& text, const Question& query, const ModelProfile& profile,
-                                  std::stop_token stop);
+                                  std::stop_token stop, RemoteAccess* denial);
 
     const IKnowledgeStore& store_;
     const IRetriever& retriever_;

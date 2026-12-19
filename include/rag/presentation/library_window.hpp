@@ -41,7 +41,7 @@ struct QuestionSettings {
     std::filesystem::path localModel;
 };
 using AskQuestion = std::function<Result<Answer>(LibrarySession&, const QuestionSettings&,
-                                                 std::string, std::stop_token)>;
+                                                 std::string, std::stop_token, RemoteAccess&)>;
 struct GuiQuestionServices {
     AskQuestion ask;
     std::function<Result<bool>(GuiProvider, std::wstring_view)> saveKey;
@@ -80,6 +80,10 @@ private:
     void report(QString message);
     void setBusy(bool busy);
     void updateSelectionActions();
+    void updatePrivacyHighlight();
+    RemoteAccess access_;
+    QLabel* privacySummary_;
+    QPushButton* selectClosed_;
     DocumentId selectedId() const;
     QLabel* selectionCount_;
     QPushButton *selectAll_, *clearSelection_, *update_, *remove_, *allow_, *restrict_;

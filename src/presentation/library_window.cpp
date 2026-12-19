@@ -58,6 +58,23 @@ bool confirm(QWidget* parent, const QString& title, const QString& message) {
     return box.exec() == QMessageBox::Yes;
 }
 
+QString denialText(const RemoteAccess& access) {
+    QStringList reasons;
+    if (!access.libraryAllowed) reasons << "Для библиотеки включён режим «Только локально».";
+    if (!access.closed.empty()) {
+        constexpr std::size_t limit = 5;
+        QStringList names;
+        for (const auto& doc : access.closed) {
+            if (names.size() == limit) break;
+            names << QFileInfo(QString::fromStdString(doc.source)).fileName();
+        }
+        if (access.closed.size() > limit)
+            names << QStringLiteral("ещё %1").arg(access.closed.size() - limit);
+        reasons << QStringLiteral("Только локально (%1): %2.").arg(access.closed.size()).arg(names.join(", "));
+    }
+    return "Внешняя обработка запрещена. " + reasons.join(" ");
+}
+
 class DocumentTable final : public QTableWidget {
 public:
     DocumentTable() : QTableWidget(0, 5) {
@@ -157,6 +174,18 @@ LibraryWindow::LibraryWindow(OpenLibrary open, OpenEmbeddings embeddings, const 
         }
     }, false);
     navigation->addStretch();
+    privacySummary_ = new QLabel;
+    privacySummary_->setObjectName("privacySummary");
+    navigation->addWidget(privacySummary_);
+    selectClosed_ = button(navigation, "Выделить закрытые", [this] {
+        QItemSelection selection;
+        for (const auto& doc : access_.closed) {
+            const auto row = static_cast<int>(doc.index);
+            selection.select(documents_->model()->index(row, 0), documents_->model()->index(row, 4));
+        }
+        documents_->selectionModel()->select(selection, QItemSelectionModel::ClearAndSelect);
+        if (!selection.isEmpty()) documents_->scrollTo(selection.first().topLeft());
+    }, true);
     layout->addLayout(navigation);
     auto* actions = new QHBoxLayout;
     auto* importButton = button(actions, "Добавить файлы", [this] {
@@ -246,6 +275,7 @@ LibraryWindow::LibraryWindow(OpenLibrary open, OpenEmbeddings embeddings, const 
         groqModel_->setVisible(kind == GuiProvider::GroqCloud);
         save->setVisible(isRemote(kind));
         remove->setVisible(isRemote(kind));
+        updatePrivacyHighlight();
     };
     connect(provider_, &QComboBox::currentIndexChanged, this, updateProvider);
     updateProvider();
@@ -294,6 +324,7 @@ LibraryWindow::LibraryWindow(OpenLibrary open, OpenEmbeddings embeddings, const 
     layout->addWidget(new QLabel("Ход обработки"));
     results_ = new QListWidget;
     results_->setObjectName("results");
+    results_->setWordWrap(true);
     layout->addWidget(results_, 1);
     auto* status = new QHBoxLayout;
     progress_ = new QProgressBar;
@@ -334,7 +365,7 @@ bool LibraryWindow::eventFilter(QObject* watched, QEvent* event) {
             const bool outsideTable = widget != documents_ && !documents_->isAncestorOf(widget);
             const bool emptyCell = widget == documents_->viewport() &&
                 !documents_->indexAt(mouse->position().toPoint()).isValid();
-            if ((outsideTable && widget != selectAll_) || emptyCell) {
+            if ((outsideTable && widget != selectAll_ && widget != selectClosed_) || emptyCell) {
                 // A document action reads the current selection in its clicked handler.
                 QMetaObject::invokeMethod(this, [this] { documents_->selectionModel()->clear(); }, Qt::QueuedConnection);
             }
@@ -347,6 +378,7 @@ void LibraryWindow::updateSelectionActions() {
     selectionCount_->setText(QStringLiteral("Выбрано: %1").arg(count));
     const bool ready = opened_ && !busy_;
     selectAll_->setEnabled(ready && documents_->rowCount() > 0);
+    selectClosed_->setEnabled(ready && !access_.closed.empty());
     clearSelection_->setEnabled(ready && count > 0);
     update_->setEnabled(ready && count == 1);
     remove_->setEnabled(ready && count == 1);
@@ -388,6 +420,8 @@ void LibraryWindow::openPath(QString selected, bool create) {
     if (create && QFileInfo::exists(selected)) { report("Выберите новый файл базы или откройте существующий."); return; }
     database_ = selected;
     opened_ = false;
+    access_ = {};
+    privacySummary_->clear();
     documents_->setRowCount(0);
     refreshHistory({});
     policy_->setText(database_);
@@ -441,7 +475,11 @@ void LibraryWindow::start(Work work, bool needsIndex, bool create, bool reloadHi
 }
 void LibraryWindow::refresh(LibrarySnapshot snapshot) {
     documents_->selectionModel()->clear();
-    policy_->setText(database_ + "  |  " + policyText(snapshot.policy) + "  |  Ревизия " + QString::number(snapshot.revision.number));
+    access_ = assessRemoteAccess(snapshot);
+    const auto total = snapshot.documents.size();
+    privacySummary_->setText(QStringLiteral("Разрешено %1 из %2 документов").arg(total - access_.closed.size()).arg(total));
+    policy_->setText(database_ + "  |  Библиотека: " + policyText(snapshot.policy) +
+                     "  |  Ревизия " + QString::number(snapshot.revision.number));
     documents_->setRowCount(static_cast<int>(snapshot.documents.size()));
     int row = 0;
     for (const auto& doc : snapshot.documents) {
@@ -457,6 +495,19 @@ void LibraryWindow::refresh(LibrarySnapshot snapshot) {
             item->setToolTip(item->text());
         }
         ++row;
+    }
+    updatePrivacyHighlight();
+}
+void LibraryWindow::updatePrivacyHighlight() {
+    const bool remote = isRemote(static_cast<GuiProvider>(provider_->currentData().toInt()));
+    for (const auto& doc : access_.closed) {
+        for (int column = 0; column < documents_->columnCount(); ++column) {
+            auto* item = documents_->item(static_cast<int>(doc.index), column);
+            item->setBackground(remote ? QBrush(QColor("#ffebce")) : QBrush{});
+            auto font = item->font();
+            font.setBold(remote && column == 4);
+            item->setFont(font);
+        }
     }
 }
 DocumentId LibraryWindow::selectedId() const {
@@ -525,10 +576,12 @@ void LibraryWindow::askQuestion(QString text) {
     }
     question_->clear();
     start([this, settings, text](auto stop, auto& session, bool& selectNewestAnswer) {
-        const auto result = questions_.ask(session, settings, text.toStdString(), stop);
+        RemoteAccess denial;
+        const auto result = questions_.ask(session, settings, text.toStdString(), stop, denial);
         selectNewestAnswer = std::holds_alternative<Answer>(result);
         const auto message = std::holds_alternative<AppError>(result)
-            ? errorText(std::get<AppError>(result), settings.provider)
+            ? (std::get<AppError>(result) == AppError::RemoteProcessingDenied
+                   ? denialText(denial) : errorText(std::get<AppError>(result), settings.provider))
             : (std::get<Answer>(result).fromCache() ? QString("Ответ из кэша.") : QString("Вопрос обработан."));
         QMetaObject::invokeMethod(this, [this, message] { report(message); }, Qt::QueuedConnection);
     }, true);

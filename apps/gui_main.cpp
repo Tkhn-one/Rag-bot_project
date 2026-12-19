@@ -31,12 +31,12 @@ int main(int argc, char** argv) {
     };
     rag::GuiQuestionServices questions;
     questions.ask = [](rag::LibrarySession& session, const rag::QuestionSettings& settings, std::string question,
-                       std::stop_token stop) -> rag::Result<rag::Answer> {
+                       std::stop_token stop, rag::RemoteAccess& denial) -> rag::Result<rag::Answer> {
         auto ask = [&](rag::ILlmProvider& provider) {
             rag::ValidatingLlmProvider verified(provider);
             rag::CachingLlmProvider cached(verified, *session.cache);
             rag::RagService service(*session.store, *session.retriever, cached, session.history);
-            return service.ask(std::move(question), stop);
+            return service.ask(std::move(question), stop, &denial);
         };
         if (rag::isRemote(settings.provider)) {
             const auto service = remoteService(settings.provider);
