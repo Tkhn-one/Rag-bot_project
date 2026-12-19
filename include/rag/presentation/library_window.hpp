@@ -79,7 +79,10 @@ private:
     void changePrivacy(bool library, DocumentPolicy policy);
     void report(QString message);
     void setBusy(bool busy);
+    void updateSelectionActions();
     DocumentId selectedId() const;
+    QLabel* selectionCount_;
+    QPushButton *selectAll_, *clearSelection_, *update_, *remove_, *allow_, *restrict_;
     OpenLibrary open_;
     OpenEmbeddings openEmbeddings_;
     IsLocalPath isLocal_;

@@ -183,7 +183,8 @@ include(CTest)
 if(BUILD_TESTING)
     if(BUILD_GUI)
         add_executable(rag_gui_tests tests/gui_library_tests.cpp src/presentation/library_window.cpp src/presentation/cli.cpp)
-        target_link_libraries(rag_gui_tests PRIVATE rag_application rag_infrastructure Qt6::Widgets)
+        find_package(Qt6 REQUIRED COMPONENTS Test)
+        target_link_libraries(rag_gui_tests PRIVATE rag_application rag_infrastructure Qt6::Widgets Qt6::Test)
         add_custom_command(TARGET rag_gui_tests POST_BUILD
             COMMAND "${CMAKE_COMMAND}" -E copy_if_different "$<TARGET_FILE:rag_pdfium>" "$<TARGET_FILE_DIR:rag_gui_tests>")
         add_test(NAME gui_library COMMAND "${CMAKE_COMMAND}" -E env

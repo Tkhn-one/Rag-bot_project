@@ -167,16 +167,21 @@ LibraryWindow::LibraryWindow(OpenLibrary open, OpenEmbeddings embeddings, const 
         const auto folder = QFileDialog::getExistingDirectory(this, "Папка документов");
         if (!folder.isEmpty()) importFiles({}, folder);
     }, true);
-    button(actions, "Обновить", [this] { updateDocument(); }, true);
-    button(actions, "Удалить", [this] { removeDocument(); }, true);
+    update_ = button(actions, "Обновить", [this] { updateDocument(); }, true);
+    remove_ = button(actions, "Удалить", [this] { removeDocument(); }, true);
     actions->addStretch();
+    selectAll_ = button(actions, "Выделить все", [this] { documents_->selectAll(); }, true);
+    clearSelection_ = button(actions, "Снять выделение", [this] { documents_->selectionModel()->clear(); }, true);
+    selectionCount_ = new QLabel;
+    selectionCount_->setObjectName("selectionCount");
+    actions->addWidget(selectionCount_);
     layout->addLayout(actions);
     documents_ = new DocumentTable;
     documents_->setObjectName("documents");
     documents_->setHorizontalHeaderLabels({"ID", "Документ", "Фрагменты", "Статус", "Приватность"});
     documents_->horizontalHeader()->setSectionResizeMode(1, QHeaderView::Stretch);
     documents_->setSelectionBehavior(QAbstractItemView::SelectRows);
-    documents_->setSelectionMode(QAbstractItemView::SingleSelection);
+    documents_->setSelectionMode(QAbstractItemView::ExtendedSelection);
     documents_->setEditTriggers(QAbstractItemView::NoEditTriggers);
     documents_->setAlternatingRowColors(true);
     documents_->verticalHeader()->hide();
@@ -184,8 +189,9 @@ LibraryWindow::LibraryWindow(OpenLibrary open, OpenEmbeddings embeddings, const 
     auto* privacy = new QHBoxLayout;
     button(privacy, "Разрешить библиотеку", [this] { changePrivacy(true, DocumentPolicy::AllowRemote); }, true);
     button(privacy, "Закрыть библиотеку", [this] { changePrivacy(true, DocumentPolicy::LocalOnly); }, true);
-    button(privacy, "Разрешить документ", [this] { changePrivacy(false, DocumentPolicy::AllowRemote); }, true);
-    button(privacy, "Закрыть документ", [this] { changePrivacy(false, DocumentPolicy::LocalOnly); }, true);
+    allow_ = button(privacy, "Разрешить выбранные", [this] { changePrivacy(false, DocumentPolicy::AllowRemote); }, true);
+    restrict_ = button(privacy, "Закрыть выбранные", [this] { changePrivacy(false, DocumentPolicy::LocalOnly); }, true);
+    connect(documents_, &QTableWidget::itemSelectionChanged, this, &LibraryWindow::updateSelectionActions);
     layout->addLayout(privacy);
     auto* settings = new QHBoxLayout;
     provider_ = new QComboBox;
@@ -328,7 +334,7 @@ bool LibraryWindow::eventFilter(QObject* watched, QEvent* event) {
             const bool outsideTable = widget != documents_ && !documents_->isAncestorOf(widget);
             const bool emptyCell = widget == documents_->viewport() &&
                 !documents_->indexAt(mouse->position().toPoint()).isValid();
-            if (outsideTable || emptyCell) {
+            if ((outsideTable && widget != selectAll_) || emptyCell) {
                 // A document action reads the current selection in its clicked handler.
                 QMetaObject::invokeMethod(this, [this] { documents_->selectionModel()->clear(); }, Qt::QueuedConnection);
             }
@@ -336,10 +342,23 @@ bool LibraryWindow::eventFilter(QObject* watched, QEvent* event) {
     }
     return QMainWindow::eventFilter(watched, event);
 }
+void LibraryWindow::updateSelectionActions() {
+    const auto count = documents_->selectionModel()->selectedRows().size();
+    selectionCount_->setText(QStringLiteral("Выбрано: %1").arg(count));
+    const bool ready = opened_ && !busy_;
+    selectAll_->setEnabled(ready && documents_->rowCount() > 0);
+    clearSelection_->setEnabled(ready && count > 0);
+    update_->setEnabled(ready && count == 1);
+    remove_->setEnabled(ready && count == 1);
+    allow_->setEnabled(ready && count > 0);
+    restrict_->setEnabled(ready && count > 0);
+}
 void LibraryWindow::setBusy(bool busy) {
     busy_ = busy;
     for (auto* item : controls_) item->setEnabled(!busy);
     for (auto* item : libraryActions_) item->setEnabled(!busy && opened_);
+    documents_->setEnabled(!busy);
+    updateSelectionActions();
     cancel_->setEnabled(busy);
     provider_->setEnabled(!busy);
     remoteModel_->setEnabled(!busy);
@@ -421,6 +440,7 @@ void LibraryWindow::start(Work work, bool needsIndex, bool create, bool reloadHi
     });
 }
 void LibraryWindow::refresh(LibrarySnapshot snapshot) {
+    documents_->selectionModel()->clear();
     policy_->setText(database_ + "  |  " + policyText(snapshot.policy) + "  |  Ревизия " + QString::number(snapshot.revision.number));
     documents_->setRowCount(static_cast<int>(snapshot.documents.size()));
     int row = 0;
@@ -441,7 +461,7 @@ void LibraryWindow::refresh(LibrarySnapshot snapshot) {
 }
 DocumentId LibraryWindow::selectedId() const {
     const auto rows = documents_->selectionModel()->selectedRows();
-    return rows.isEmpty() ? 0 : static_cast<DocumentId>(rows.front().data(Qt::UserRole).toULongLong());
+    return rows.size() == 1 ? static_cast<DocumentId>(rows.front().data(Qt::UserRole).toULongLong()) : 0;
 }
 void LibraryWindow::refreshHistory(std::vector<HistoryEntry> entries, bool selectNewest) {
     const int selected = history_->currentRow();
@@ -557,13 +577,18 @@ void LibraryWindow::showSource(bool openFile) {
     }, false, false, false);
 }
 void LibraryWindow::changePrivacy(bool library, DocumentPolicy policy) {
-    const auto id = selectedId();
-    if (!library && !id) { report("Выберите документ."); return; }
+    std::vector<DocumentId> ids;
+    if (!library) {
+        for (const auto& row : documents_->selectionModel()->selectedRows())
+            ids.push_back(static_cast<DocumentId>(row.data(Qt::UserRole).toULongLong()));
+        if (ids.empty()) { report("Выберите документы."); return; }
+    }
     if (policy == DocumentPolicy::AllowRemote && !confirm(this, "Приватность",
-        library ? "Разрешить внешнюю обработку библиотеки? Каждый документ и получателя нужно подтвердить отдельно."
-                : "Разрешить внешнюю обработку фрагментов выбранного документа? Получателя нужно подтвердить отдельно.")) return;
-    start([this, library, id, policy](auto, auto& session, auto&) {
-        auto result = library ? session.store->setLibraryPolicy(policy) : session.store->setDocumentPolicy(id, policy);
+        library ? QStringLiteral("Разрешить внешнюю обработку библиотеки? Документы и получателя нужно подтвердить отдельно.")
+                : QStringLiteral("Выбрано документов: %1. Разрешить внешнюю обработку их фрагментов? "
+                                 "Получателя нужно подтвердить отдельно.").arg(ids.size()))) return;
+    start([this, library, ids = std::move(ids), policy](auto, auto& session, auto&) {
+        auto result = library ? session.store->setLibraryPolicy(policy) : session.store->setDocumentPolicies(ids, policy);
         const auto message = std::holds_alternative<AppError>(result) ? errorText(std::get<AppError>(result)) : policyText(policy);
         QMetaObject::invokeMethod(this, [this, message] { report(message); }, Qt::QueuedConnection);
     });

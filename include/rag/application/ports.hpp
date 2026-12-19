@@ -152,7 +152,11 @@ public:
 
     // Return true for a committed change, false for an already active policy.
     virtual Result<bool> setLibraryPolicy(DocumentPolicy policy) = 0;
-    virtual Result<bool> setDocumentPolicy(DocumentId id, DocumentPolicy policy) = 0;
+    Result<bool> setDocumentPolicy(DocumentId id, DocumentPolicy policy) {
+        return setDocumentPolicies({&id, 1}, policy);
+    }
+    // All active IDs must exist. Commit the entire batch in one revision or leave it unchanged.
+    virtual Result<bool> setDocumentPolicies(std::span<const DocumentId> ids, DocumentPolicy policy) = 0;
 };
 
 enum class EmbeddingInput { Document, Query };

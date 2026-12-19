@@ -408,6 +408,28 @@ void invalidDatabase(const fs::path& directory) {
 }
 
 void policyRevisions(const fs::path& directory, const fs::path& demo) {
+    const auto batchPath = directory / "batch.sqlite";
+    auto batch = openStore(batchPath);
+    const TxtReader batchReader;
+    IndexingService batchIndex(batchReader, *batch);
+    requireValue(batchIndex.import(demo / "contract.txt"), "import first");
+    requireValue(batchIndex.import(demo / "decisions.txt"), "import second");
+    const auto before = requireValue(batch->snapshot(), "before batch");
+    const DocumentId ids[] = {before.documents.at(0).id(), before.documents.at(1).id()};
+    const DocumentId invalid[] = {ids[0], 0};
+    requireError(batch->setDocumentPolicies(invalid, DocumentPolicy::AllowRemote), AppError::StoreWriteFailed,
+                 "missing second document must abort batch");
+    const auto rolledBack = requireValue(openStore(batchPath)->snapshot(), "after failed batch");
+    require(rolledBack.revision.number == before.revision.number &&
+                rolledBack.documents.front().policy() == DocumentPolicy::LocalOnly, "first change rolled back");
+    require(requireValue(batch->setDocumentPolicies(ids, DocumentPolicy::AllowRemote), "grant batch") &&
+                !requireValue(batch->setDocumentPolicies(ids, DocumentPolicy::AllowRemote), "repeat batch"),
+            "repeated batch is a no-op");
+    const auto granted = requireValue(openStore(batchPath)->snapshot(), "after batch");
+    require(granted.revision.number == before.revision.number + 1 &&
+                granted.documents.front().policy() == DocumentPolicy::AllowRemote &&
+                granted.documents.back().policy() == DocumentPolicy::AllowRemote, "one revision for both grants");
+
     const auto path = directory / "policies.sqlite";
     const auto observer = openStore(path);
     const auto initial = requireValue(observer->snapshot(), "reading initial library");

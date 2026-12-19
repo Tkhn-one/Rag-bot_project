@@ -15,6 +15,8 @@
 #include <QToolTip>
 #include <QMessageBox>
 #include <QMouseEvent>
+#include <QtTest/QTest>
+#include <QLabel>
 #include <QTextEdit>
 #include <QComboBox>
 #include <QInputDialog>
@@ -222,6 +224,59 @@ int main(int argc, char** argv) {
         window.openPath(db, false);
         waitUntil([&] { return !window.isBusy(); });
         require(table->rowCount() == 3, "cancelled document absent after reopen");
+        auto action = [&](const QString& name) {
+            for (auto* item : window.findChildren<QPushButton*>())
+                if (item->text() == name) return item;
+            throw std::runtime_error("missing document action");
+        };
+        auto* count = window.findChild<QLabel*>("selectionCount");
+        auto checkSelection = [&](int n) {
+            require(count && count->text() == QStringLiteral("Выбрано: %1").arg(n) &&
+                    table->selectionModel()->selectedRows().size() == n, "selected row count");
+            require(action("Удалить")->isEnabled() == (n == 1) && action("Обновить")->isEnabled() == (n == 1) &&
+                    action("Разрешить выбранные")->isEnabled() == (n > 0), "document actions follow selection");
+        };
+        checkSelection(0);
+        const auto lastCell = table->visualItemRect(table->item(2, 1)).center();
+        click(viewport, firstCell);
+        checkSelection(1);
+        // Deliver modified clicks through the window so Qt tracks the keyboard modifiers.
+        QTest::mouseClick(window.windowHandle(), Qt::LeftButton, Qt::ShiftModifier, viewport->mapTo(&window, lastCell));
+        checkSelection(3);
+        action("Снять выделение")->click();
+        checkSelection(0);
+        QTest::keyClick(table, Qt::Key_A, Qt::ControlModifier);
+        checkSelection(3);
+        action("Снять выделение")->click();
+        auto* allButton = action("Выделить все");
+        click(allButton, allButton->rect().center());
+        QCoreApplication::processEvents();
+        checkSelection(3);
+        action("Снять выделение")->click();
+        click(viewport, firstCell);
+        QTest::mouseClick(window.windowHandle(), Qt::LeftButton, Qt::ControlModifier, viewport->mapTo(&window, lastCell));
+        checkSelection(2);
+        int confirmations = 0;
+        QTimer confirmation;
+        QObject::connect(&confirmation, &QTimer::timeout, [&] {
+            if (auto* box = qobject_cast<QMessageBox*>(QApplication::activeModalWidget())) {
+                confirmations += box->text().contains("Выбрано документов: 2") ? 1 : 10;
+                box->button(QMessageBox::Yes)->click();
+            }
+        });
+        confirmation.start(10);
+        auto* grant = action("Разрешить выбранные");
+        click(grant, grant->rect().center());
+        confirmation.stop();
+        waitUntil([&] { return !window.isBusy(); });
+        require(confirmations == 1 && table->item(0, 4)->text() == "Разрешена отправка" &&
+                table->item(1, 4)->text() == "Только локально" && table->item(2, 4)->text() == "Разрешена отправка",
+                "one confirmation applies only to Ctrl-selected documents");
+        allButton->click();
+        action("Закрыть выбранные")->click();
+        waitUntil([&] { return !window.isBusy(); });
+        for (int i = 0; i < 3; ++i)
+            require(table->item(i, 4)->text() == "Только локально", "batch revocation");
         auto* history = window.findChild<QListWidget*>("history");
         auto* answer = window.findChild<QTextEdit*>("answer");
         auto* citations = window.findChild<QListWidget*>("citations");

@@ -526,7 +526,7 @@ Result<std::optional<std::vector<DocumentId>>> readContext(sqlite3 *db, const ch
     return ids;
 }
 
-Result<bool> changePolicy(sqlite3* database, sqlite3_int64 id, DocumentPolicy policy,
+Result<bool> changePolicy(sqlite3* database, std::span<const DocumentId> ids, DocumentPolicy policy,
                           const char* readSql, const char* updateSql) {
     WriteTransaction transaction(database);
     if (!transaction.started()) {
@@ -535,18 +535,29 @@ Result<bool> changePolicy(sqlite3* database, sqlite3_int64 id, DocumentPolicy po
     }
     const int requested = policy == DocumentPolicy::AllowRemote ? 1 : 0;
     const auto current = prepare(database, readSql);
-    if (!current || sqlite3_bind_int64(current.get(), 1, id) != SQLITE_OK ||
-        sqlite3_step(current.get()) != SQLITE_ROW) {
-        return databaseError(database, AppError::StoreWriteFailed);
-    }
-    if (sqlite3_column_int(current.get(), 0) == requested) {
-        return false;
-    }
     const auto update = prepare(database, updateSql);
-    if (!update || sqlite3_bind_int64(update.get(), 1, id) != SQLITE_OK ||
-        sqlite3_bind_int(update.get(), 2, requested) != SQLITE_OK ||
-        sqlite3_step(update.get()) != SQLITE_DONE || sqlite3_changes(database) != 1 ||
-        !advanceRevision(database) || !transaction.commit()) {
+    if (!current || !update) return databaseError(database, AppError::StoreWriteFailed);
+    bool changed = false;
+    for (auto id : ids) {
+        if (!std::in_range<sqlite3_int64>(id)) return AppError::StoreWriteFailed;
+        const auto key = static_cast<sqlite3_int64>(id);
+        if (sqlite3_bind_int64(current.get(), 1, key) != SQLITE_OK ||
+            sqlite3_step(current.get()) != SQLITE_ROW) {
+            return databaseError(database, AppError::StoreWriteFailed);
+        }
+        const bool same = sqlite3_column_int(current.get(), 0) == requested;
+        if (sqlite3_reset(current.get()) != SQLITE_OK) return AppError::StoreWriteFailed;
+        if (same) continue;
+        if (sqlite3_bind_int64(update.get(), 1, key) != SQLITE_OK ||
+            sqlite3_bind_int(update.get(), 2, requested) != SQLITE_OK ||
+            sqlite3_step(update.get()) != SQLITE_DONE || sqlite3_changes(database) != 1 ||
+            sqlite3_reset(update.get()) != SQLITE_OK) {
+            return databaseError(database, AppError::StoreWriteFailed);
+        }
+        changed = true;
+    }
+    if (!changed) return false;
+    if (!advanceRevision(database) || !transaction.commit()) {
         return databaseError(database, AppError::StoreWriteFailed);
     }
     return true;
@@ -1071,15 +1082,13 @@ Result<std::size_t> SqliteKnowledgeStore::cleanupSources() {
 }
 
 Result<bool> SqliteKnowledgeStore::setLibraryPolicy(DocumentPolicy policy) {
-    return changePolicy(database_.get(), 1, policy, "SELECT policy FROM library WHERE id = ?1",
+    constexpr DocumentId libraryId = 1;
+    return changePolicy(database_.get(), {&libraryId, 1}, policy, "SELECT policy FROM library WHERE id = ?1",
                         "UPDATE library SET policy = ?2 WHERE id = ?1");
 }
 
-Result<bool> SqliteKnowledgeStore::setDocumentPolicy(DocumentId id, DocumentPolicy policy) {
-    if (!std::in_range<sqlite3_int64>(id)) {
-        return AppError::StoreWriteFailed;
-    }
-    return changePolicy(database_.get(), static_cast<sqlite3_int64>(id), policy,
+Result<bool> SqliteKnowledgeStore::setDocumentPolicies(std::span<const DocumentId> ids, DocumentPolicy policy) {
+    return changePolicy(database_.get(), ids, policy,
                         "SELECT policy FROM documents WHERE id = ?1 AND retired_revision IS NULL",
                         "UPDATE documents SET policy = ?2 WHERE id = ?1 AND retired_revision IS NULL");
 }

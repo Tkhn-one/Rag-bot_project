@@ -42,7 +42,9 @@ public:
     Result<LibrarySnapshot> snapshot() const override { return AppError::StoreReadFailed; }
     Result<Answer> runRemoteQuestion(const RemoteQuestion& question) const override { return question(); }
     Result<bool> setLibraryPolicy(DocumentPolicy) override { return AppError::StoreWriteFailed; }
-    Result<bool> setDocumentPolicy(DocumentId, DocumentPolicy) override { return AppError::StoreWriteFailed; }
+    Result<bool> setDocumentPolicies(std::span<const DocumentId>, DocumentPolicy) override {
+        return AppError::StoreWriteFailed;
+    }
 };
 
 class PagedReader final : public IDocumentReader {

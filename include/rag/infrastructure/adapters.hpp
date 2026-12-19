@@ -89,15 +89,15 @@ public:
         return true;
     }
 
-    Result<bool> setDocumentPolicy(DocumentId id, DocumentPolicy policy) override {
-        const auto document = std::ranges::find(documents_, id, &IndexedDocument::id);
-        if (document == documents_.end()) {
-            return AppError::StoreWriteFailed;
+    Result<bool> setDocumentPolicies(std::span<const DocumentId> ids, DocumentPolicy policy) override {
+        std::vector<IndexedDocument*> changes;
+        for (auto id : ids) {
+            auto document = std::ranges::find(documents_, id, &IndexedDocument::id);
+            if (document == documents_.end()) return AppError::StoreWriteFailed;
+            if (document->policy() != policy) changes.push_back(&*document);
         }
-        if (document->policy() == policy) {
-            return false;
-        }
-        document->setPolicy(policy);
+        if (changes.empty()) return false;
+        for (auto* document : changes) document->setPolicy(policy);
         ++revision_.number;
         return true;
     }
